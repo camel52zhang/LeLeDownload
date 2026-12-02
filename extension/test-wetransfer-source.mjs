@@ -540,3 +540,296 @@ test('[实源][F9] 逐文件 download 应并发发起（最大并发数 = 文件
   assert.equal(files.length, N, '并发下所有文件都应成功');
   assert.equal(maxInFlight, N, '应并发 ' + N + ' 个 download 请求（串行则为 1）');
 });
+
+// --- onCreated 接管：复用官方解析链路（真源码，依赖注入） ---------------------
+// 这里直接抽取 background.js 的接管函数执行，避免只测 test-wetransfer-oncreated.mjs 里的副本。
+
+function loadCaptureImpl(overrides = {}) {
+  const parts = [
+    extractFunction(BG, 'pickWetransferPageUrl'),
+    extractFunction(BG, 'handleWetransferCapture'),
+    'return { pickWetransferPageUrl, handleWetransferCapture };',
+  ];
+  const factory = new Function(
+    'extractWeTransferIds', 'resolveWeTransfer', 'buildWetransferHeaders',
+    'sendToLeleDownload', 'notify', 'chrome', 'recentWetransferLanding',
+    'WETRANSFER_LANDING_CACHE_MS', 'console',
+    parts.join('\n')
+  );
+  return factory(
+    overrides.extractWeTransferIds || IMPL.extractWeTransferIds,
+    overrides.resolveWeTransfer || IMPL.resolveWeTransfer,
+    overrides.buildWetransferHeaders || (async () => ({ 'User-Agent': 'UA' })),
+    overrides.sendToLeleDownload || (async () => ({ ok: true })),
+    overrides.notify || (() => {}),
+    overrides.chrome || {},
+    overrides.recentWetransferLanding || { url: '', at: Date.now() },
+    overrides.WETRANSFER_LANDING_CACHE_MS || 10000,
+    { log() {} }
+  );
+}
+
+const PROXY_URL = 'https://wetransfer.com/download/local-bartender?id=eyJhIjoiYiJ9';
+
+test('[实源][接管] referrer 提取 tid/sh，畸形 referrer 走缓存兜底，代理 URL 绝不被选中', () => {
+  const { pickWetransferPageUrl } = loadCaptureImpl();
+  assert.equal(pickWetransferPageUrl(LONG, ''), LONG, '落地页 referrer 应直接采用');
+  assert.equal(pickWetransferPageUrl(SHORT, ''), SHORT, 'we.tl 短链应交由解析器展开');
+  assert.equal(pickWetransferPageUrl('', LONG), LONG, 'referrer 缺失时走缓存');
+  assert.equal(pickWetransferPageUrl('not a url', LONG), LONG, '畸形 referrer 走缓存');
+  assert.equal(pickWetransferPageUrl('https://wetransfer.com/transfers/a/b', LONG), LONG, '非 downloads 路径走缓存');
+  assert.equal(pickWetransferPageUrl(PROXY_URL, ''), '', '一次性代理 URL 不能被当成解析源');
+  assert.equal(pickWetransferPageUrl(null, ''), '');
+  assert.equal(pickWetransferPageUrl('', ''), '');
+});
+
+test('[实源][接管] 用官方直链+真文件名下发 App，成功才 cancel/erase', async () => {
+  const sends = [];
+  const cancelIds = [];
+  const eraseIds = [];
+  const direct = 'https://eu-west-1-files.wetransfer.net/f.xlsx?Expires=1&Signature=s';
+  const realName = 'L2709-496 Genevieve Bomber Jacket (1).xlsx';
+  const { handleWetransferCapture } = loadCaptureImpl({
+    resolveWeTransfer: async (url) => {
+      assert.equal(url, LONG);
+      return { files: [{ name: realName, size: '13.24 MB', url: direct }] };
+    },
+    sendToLeleDownload: async (url, headers, filename) => {
+      sends.push({ url, headers, filename });
+      return { ok: true };
+    },
+    chrome: {
+      downloads: {
+        cancel: (id) => cancelIds.push(id),
+        erase: (o) => eraseIds.push(o.id),
+      },
+    },
+  });
+  const out = await handleWetransferCapture({ id: 42, url: PROXY_URL, referrer: LONG });
+  assert.equal(out.ok, true);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].url, direct, '必须下发官方 CDN 直链');
+  assert.equal(sends[0].filename, realName, '必须下发真文件名，不能是 local-bartender');
+  assert.ok(!sends[0].url.includes('/download/local-bartender'), '绝不能下发一次性代理 URL');
+  assert.equal(sends[0].headers.Referer, LONG, 'Referer 应指向落地页');
+  assert.deepEqual(cancelIds, [42]);
+  assert.deepEqual(eraseIds, [42]);
+});
+
+test('[实源][接管] 解析失败/App 未接收时不得 cancel/erase，保留浏览器原生下载', async () => {
+  const cancelIds = [];
+  const eraseIds = [];
+  const sends = [];
+  const item = { id: 7, url: PROXY_URL, referrer: LONG };
+  const mk = (overrides) => loadCaptureImpl(Object.assign({
+    sendToLeleDownload: async () => { sends.push(1); return { ok: true }; },
+    chrome: {
+      downloads: {
+        cancel: (id) => cancelIds.push(id),
+        erase: (o) => eraseIds.push(o.id),
+      },
+    },
+  }, overrides));
+
+  // 解析失败（接口 500）：不发不下发、不取消
+  const a = mk({ resolveWeTransfer: async () => { throw new Error('WeTransfer 取文件列表失败：HTTP 500'); } });
+  const ra = await a.handleWetransferCapture(item);
+  assert.equal(ra.ok, false);
+  assert.ok(/HTTP 500/.test(ra.error.message));
+  assert.equal(sends.length, 0, '解析失败不得下发 App');
+  assert.deepEqual(cancelIds, [], '解析失败不得 cancel');
+  assert.deepEqual(eraseIds, []);
+
+  // 解析成功但 App 拒绝（res.ok=false）：也不取消浏览器下载
+  const b = mk({
+    resolveWeTransfer: async () => ({ files: [{ name: 'f.xlsx', url: 'https://cdn/f.xlsx' }] }),
+    sendToLeleDownload: async () => ({ ok: false, msg: 'create_failed' }),
+  });
+  const rb = await b.handleWetransferCapture(item);
+  assert.equal(rb.ok, false);
+  assert.equal(rb.sent, 0);
+  assert.deepEqual(cancelIds, [], 'App 未接收不得 cancel');
+  assert.deepEqual(eraseIds, []);
+});
+
+test('[实源][接管] referrer 与缓存均缺失时放弃接管，不下发也不取消', async () => {
+  let resolveCalled = 0;
+  let sent = 0;
+  const cancelIds = [];
+  const eraseIds = [];
+  const { handleWetransferCapture } = loadCaptureImpl({
+    resolveWeTransfer: async () => { resolveCalled++; return { files: [] }; },
+    sendToLeleDownload: async () => { sent++; return { ok: true }; },
+    chrome: { downloads: { cancel: (id) => cancelIds.push(id), erase: (o) => eraseIds.push(o.id) } },
+  });
+  const out = await handleWetransferCapture({ id: 9, url: PROXY_URL, referrer: '' });
+  assert.equal(out.abandoned, true);
+  assert.equal(out.ok, false);
+  assert.equal(resolveCalled, 0, '拿不到落地页就不应发起解析');
+  assert.equal(sent, 0, '绝不能把代理 URL 下发 App');
+  assert.deepEqual(cancelIds, []);
+  assert.deepEqual(eraseIds, []);
+});
+
+test('[实源][接管] 缓存超过 10s 不再兜底，避免错配过期分享', async () => {
+  let resolveCalled = 0;
+  const { handleWetransferCapture } = loadCaptureImpl({
+    resolveWeTransfer: async () => { resolveCalled++; return { files: [] }; },
+    recentWetransferLanding: { url: LONG, at: Date.now() - 11000 },
+  });
+  const out = await handleWetransferCapture({ id: 1, url: PROXY_URL, referrer: '' });
+  assert.equal(out.abandoned, true);
+  assert.equal(resolveCalled, 0);
+});
+
+test('[实源][接管] 多文件全量成功时全部加入下载、取消浏览器下载并通知已接管 N 个文件', async () => {
+  const sends = [];
+  const notes = [];
+  const cancelIds = [];
+  const eraseIds = [];
+  const { handleWetransferCapture } = loadCaptureImpl({
+    resolveWeTransfer: async () => ({
+      files: [
+        { name: 'a.xlsx', url: 'https://cdn/a.xlsx' },
+        { name: 'b.pdf', url: 'https://cdn/b.pdf' },
+      ],
+    }),
+    sendToLeleDownload: async (url, headers, filename) => { sends.push(filename); return { ok: true }; },
+    notify: (m) => notes.push(m),
+    chrome: {
+      downloads: {
+        cancel: (id) => cancelIds.push(id),
+        erase: (o) => eraseIds.push(o.id),
+      },
+    },
+  });
+  const out = await handleWetransferCapture({ id: 5, url: PROXY_URL, referrer: LONG });
+  assert.equal(out.sent, 2);
+  assert.equal(out.ok, true, '全量成功应视作完全接管');
+  assert.equal(out.partial, false);
+  assert.deepEqual(sends, ['a.xlsx', 'b.pdf']);
+  assert.deepEqual(cancelIds, [5], '全量成功才 cancel 浏览器下载');
+  assert.deepEqual(eraseIds, [5]);
+  assert.ok(notes.some((m) => /2 个文件/.test(m)), '全量成功通知应说明数量：' + notes.join(' | '));
+});
+
+test('[实源][接管] 部分成功时不得取消浏览器下载，通知说明其余保留浏览器下载', async () => {
+  const cancelIds = [];
+  const eraseIds = [];
+  const notes = [];
+  const { handleWetransferCapture } = loadCaptureImpl({
+    resolveWeTransfer: async () => ({
+      files: [
+        { name: 'A.xlsx', url: 'https://cdn/A.xlsx' },
+        { name: 'B.pdf', url: 'https://cdn/B.pdf' },
+      ],
+    }),
+    // A 是用户点击的文件，App 侧失败；B 成功。此时若 cancel，A 将彻底丢失。
+    sendToLeleDownload: async (url, headers, filename) => (
+      filename === 'A.xlsx' ? { ok: false, msg: 'create_failed' } : { ok: true }
+    ),
+    notify: (m) => notes.push(m),
+    chrome: {
+      downloads: {
+        cancel: (id) => cancelIds.push(id),
+        erase: (o) => eraseIds.push(o.id),
+      },
+    },
+  });
+  const out = await handleWetransferCapture({ id: 33, url: PROXY_URL, referrer: LONG });
+  assert.equal(out.ok, false, '部分成功不能算完全接管');
+  assert.equal(out.partial, true);
+  assert.equal(out.sent, 1);
+  assert.equal(out.total, 2);
+  assert.deepEqual(cancelIds, [], '部分成功不得 cancel，否则用户点击的 A 会彻底丢失');
+  assert.deepEqual(eraseIds, [], '部分成功不得 erase');
+  assert.ok(notes.some((m) => /保留浏览器下载/.test(m)), '通知应说明保留浏览器下载：' + notes.join(' | '));
+});
+
+test('[实源][接管] 去重冷却仍生效：同一 URL 1.5s 内重复触发被跳过', () => {
+  const make = () => new Function(
+    'wetransferCooldownMap', 'WETRANSFER_COOLDOWN_MS',
+    extractFunction(BG, 'isWetransferCaptureCooling') + '\nreturn isWetransferCaptureCooling;'
+  )(new Map(), 1500);
+  const cool = make();
+  assert.equal(cool(PROXY_URL), false, '首次应可接管');
+  assert.equal(cool(PROXY_URL), true, '冷却期内应跳过');
+  assert.equal(make()(PROXY_URL), false, '不同实例（如 SW 重启）冷却状态独立');
+});
+
+test('[实源][接管] share-link 上报的落地页 Referer 会写入兜底缓存，代理 URL 不写入', () => {
+  const cache = { url: '', at: 0 };
+  const remember = new Function(
+    'extractWeTransferIds', 'recentWetransferLanding',
+    extractFunction(BG, 'rememberWetransferLanding') + '\nreturn rememberWetransferLanding;'
+  )(IMPL.extractWeTransferIds, cache);
+  remember(LONG);
+  assert.equal(cache.url, LONG);
+  assert.ok(cache.at > 0);
+  cache.url = '';
+  cache.at = 0;
+  remember(PROXY_URL);
+  remember('not a url');
+  assert.equal(cache.url, '', '代理 URL / 畸形 URL 不应污染兜底缓存');
+});
+
+test('[实源][接管] 兜底缓存一次性消费：消费后同一窗口内第二次调用不再命中', async () => {
+  const cache = { url: '', at: 0 };
+  const remember = new Function(
+    'extractWeTransferIds', 'recentWetransferLanding',
+    extractFunction(BG, 'rememberWetransferLanding') + '\nreturn rememberWetransferLanding;'
+  )(IMPL.extractWeTransferIds, cache);
+  remember(LONG);
+  assert.equal(cache.url, LONG, '前置：缓存已写入落地页');
+
+  let resolveCalled = 0;
+  const { handleWetransferCapture } = loadCaptureImpl({
+    recentWetransferLanding: cache, // 与 remember 共用同一槽，直接观察消费效果
+    resolveWeTransfer: async () => {
+      resolveCalled++;
+      return { files: [{ name: 'f.xlsx', url: 'https://cdn/f.xlsx' }] };
+    },
+    sendToLeleDownload: async () => ({ ok: true }),
+    chrome: { downloads: { cancel() {}, erase() {} } },
+  });
+  const item = { id: 12, url: PROXY_URL, referrer: '' };
+
+  const first = await handleWetransferCapture(item);
+  assert.equal(first.ok, true, '首次应命中缓存并完成接管');
+  assert.equal(resolveCalled, 1);
+  assert.equal(cache.url, '', '取到 pageUrl 后缓存应立即清空');
+  assert.equal(cache.at, 0);
+
+  const second = await handleWetransferCapture(item);
+  assert.equal(second.abandoned, true, '同一窗口内第二次调用不应再命中缓存，避免错配到上一个分享');
+  assert.equal(resolveCalled, 1, '第二次不应再发起解析');
+});
+
+test('[实源][接管] 取直链失败（warning）不得误判全量成功，必须保留浏览器下载', async () => {
+  const cancelIds = [];
+  const eraseIds = [];
+  const notes = [];
+  const { handleWetransferCapture } = loadCaptureImpl({
+    // resolveWeTransfer 剔除取直链失败的 A.xlsx，成功的 B.pdf 才进 files，失败原因只在 warning 中。
+    resolveWeTransfer: async () => ({
+      files: [{ name: 'B.pdf', url: 'https://cdn/B.pdf' }],
+      warning: '有 1 个文件取直链失败（其余 1 个可用）：A.xlsx: timeout',
+    }),
+    sendToLeleDownload: async () => ({ ok: true }),
+    notify: (m) => notes.push(m),
+    chrome: {
+      downloads: {
+        cancel: (id) => cancelIds.push(id),
+        erase: (o) => eraseIds.push(o.id),
+      },
+    },
+  });
+  const out = await handleWetransferCapture({ id: 77, url: PROXY_URL, referrer: LONG });
+  assert.equal(out.ok, false, 'warning 存在时不能报完全接管');
+  assert.equal(out.partial, true);
+  assert.equal(out.sent, 1);
+  assert.equal(out.resolveFailed, true);
+  assert.deepEqual(cancelIds, [], '取直链失败时不得 cancel，否则用户点击的 A 会彻底丢失');
+  assert.deepEqual(eraseIds, []);
+  assert.ok(notes.some((m) => /保留浏览器下载/.test(m)), '通知应说明浏览器兜底：' + notes.join(' | '));
+});

@@ -197,6 +197,9 @@ async function handleShareLink(message) {
   // （页面头带真实 Referer/页面 Cookie，优先级更高）。
   let finalHeaders = headers;
   if (isWetransferDownloadUrl(url)) {
+    // 顺手记下页面上报的落地页 Referer，供 onCreated 接管在 item.referrer 缺失时兜底。
+    // 只认能提取 tid/sh 的地址，畸形/代理 URL 会被 rememberWetransferLanding 忽略。
+    rememberWetransferLanding((headers && (headers.Referer || headers.referer)) || '');
     try {
       const wtHeaders = await buildWetransferHeaders();
       finalHeaders = Object.assign({}, wtHeaders, headers || {});
@@ -469,6 +472,33 @@ function isWetransferCaptureCooling(url) {
   return false;
 }
 
+// 最近一次识别到的 WeTransfer 落地页 URL（/downloads/<tid>/<sh>），作为 onCreated 时
+// item.referrer 缺失的兜底。带 10s 时间窗且**一次性消费**，避免把过期/错配的分享当成
+// 当前下载源（连续打开 A、B 两个分享且 B 的 referrer 缺失时，绝不能错配到 A）。
+// 写入方：content-script 上报的 share-link 头 Referer（同一落地页常同时触发两条路径）。
+const recentWetransferLanding = { url: '', at: 0 };
+const WETRANSFER_LANDING_CACHE_MS = 10000;
+function rememberWetransferLanding(url) {
+  if (!extractWeTransferIds(url)) return;
+  recentWetransferLanding.url = url;
+  recentWetransferLanding.at = Date.now();
+}
+
+// 纯函数：从 referrer 与最近落地页缓存中挑出可用于官方解析的地址。
+// 命中条件：落地页（extractWeTransferIds 可提取 tid/sh）或 we.tl 短链（resolveWeTransfer 内部会展开）。
+// 关键：一次性流式代理 URL（/download/<slug>?id=<base64>）提取不到 ids，绝不会被选中下发。
+function pickWetransferPageUrl(referrer, cachedUrl) {
+  for (const u of [referrer, cachedUrl]) {
+    if (!u || typeof u !== 'string') continue;
+    if (extractWeTransferIds(u)) return u;
+    try {
+      const h = new URL(u).hostname.toLowerCase();
+      if (h === 'we.tl' || h.endsWith('.we.tl')) return u;
+    } catch (_) { /* 畸形 URL：跳过，继续尝试下一个来源 */ }
+  }
+  return '';
+}
+
 // 自动接管跳过判定（纯函数，便于单测）：非 http(s) URL 与 addon 商店域名不接管，
 // 不干扰浏览器自身行为（blob:/data:/magnet: 及扩展商店页下载）。
 function shouldSkipAutoCapture(url) {
@@ -538,6 +568,98 @@ async function handleGenericCapture(item, filename) {
   return res;
 }
 
+// WeTransfer 接管（2026-12 修复）：不再下发 onCreated 抓到的一次性流式代理 URL
+// （/download/<slug>?id=<base64> 的鉴权令牌已被浏览器消费，App 重放必得 404，
+// 且从代理末段推导出 local-bartender 这种错任务名），而是复用已验证成功的官方
+// 解析链路 resolveWeTransfer（prepare-download + download）拿全新 CDN 直链 + 真文件名。
+// 落地页取自 item.referrer，缺失时用 recentWetransferLanding 兜底；两者都没有就放弃接管。
+// 任何失败（含部分成功中的失败项）都不 cancel/erase，保留浏览器原生下载作兜底；
+// 只有全部文件都成功下发才取消浏览器下载。
+async function handleWetransferCapture(item) {
+  const cached = (Date.now() - recentWetransferLanding.at < WETRANSFER_LANDING_CACHE_MS)
+    ? recentWetransferLanding.url : '';
+  const pageUrl = pickWetransferPageUrl(item.referrer, cached);
+  // 一次性消费：无论来自 referrer 还是缓存，取到落地页后立即清空缓存。
+  // 否则同一窗口内打开下一个分享且 referrer 缺失时会错配到上一个分享，
+  // 进而取消掉新分享的浏览器下载，造成下错文件。
+  recentWetransferLanding.url = '';
+  recentWetransferLanding.at = 0;
+  if (!pageUrl) {
+    console.log('[乐乐] WeTransfer 接管：referrer 与缓存均无落地页，放弃接管，保留浏览器下载：', item.url);
+    notify('WeTransfer 接管失败：找不到来源页面，已保留浏览器下载');
+    return { ok: false, abandoned: true };
+  }
+
+  let out;
+  try {
+    out = await resolveWeTransfer(pageUrl, '');
+  } catch (e) {
+    console.log('[乐乐] WeTransfer 官方解析失败，保留浏览器下载：', e);
+    notify('WeTransfer 解析失败，已保留浏览器下载');
+    return { ok: false, error: e };
+  }
+  const files = ((out && out.files) || []).filter((f) => f && f.url);
+  if (!files.length) {
+    console.log('[乐乐] WeTransfer 解析未拿到有效直链，保留浏览器下载：', item.url);
+    notify('WeTransfer 解析未拿到文件，已保留浏览器下载');
+    return { ok: false, error: new Error('无有效直链') };
+  }
+
+  let browserHeaders;
+  try {
+    browserHeaders = await buildWetransferHeaders();
+  } catch (_) { /* 头组装失败仍可下发：官方 CDN 直链自带签名 */ }
+
+  let sent = 0;
+  const sentNames = [];
+  for (const f of files) {
+    // 官方直链带签名，Referer 指向落地页更贴近浏览器；文件自带 headers 优先。
+    const headers = Object.assign({}, browserHeaders, { Referer: pageUrl }, f.headers || {});
+    const res = await sendToLeleDownload(f.url, headers, f.name);
+    if (res && res.ok) {
+      sent++;
+      sentNames.push(f.name);
+    } else {
+      console.log('[乐乐] WeTransfer 文件下发失败：', f.name, (res && res.msg) || '');
+    }
+  }
+  if (!sent) {
+    notify('乐乐下载器未接收，已保留浏览器下载');
+    return { ok: false, sent: 0, total: files.length };
+  }
+
+  // 仅全量成功才取消浏览器下载。部分成功时必须保留浏览器原生下载：
+  // 用户点击的那个文件若在 App 侧下发失败、浏览器下载又被取消，该文件就彻底丢失。
+  // 注意 resolveWeTransfer 会把「取直链失败」的文件从 files 中剔除，只在 warning 里回传，
+  // 故 files.length 已不等于分享真实文件数；只要 warning 存在就绝不能算全量接管。
+  const hadResolveFailure = !!(out && out.warning);
+  const allSent = !hadResolveFailure && sent === files.length;
+  if (allSent) {
+    try {
+      chrome.downloads.cancel(item.id);
+      chrome.downloads.erase({ id: item.id });
+    } catch (_) { /* Firefox 部分版本 cancel 行为差异，忽略 */ }
+  }
+  if (hadResolveFailure && sent > 0) {
+    notify('乐乐下载器已接管 WeTransfer：' + sent + ' 个文件（部分文件取直链失败，已保留浏览器下载兜底）');
+  } else if (allSent) {
+    notify(files.length > 1
+      ? '乐乐下载器已接管 WeTransfer：' + files.length + ' 个文件'
+      : '乐乐下载器已接管 WeTransfer：' + sentNames[0]);
+  } else {
+    notify('乐乐下载器已接管 WeTransfer：' + sent + '/' + files.length + ' 个文件，其余保留浏览器下载');
+  }
+  return {
+    ok: allSent,
+    partial: !allSent,
+    sent: sent,
+    total: files.length,
+    pageUrl: pageUrl,
+    resolveFailed: hadResolveFailure,
+    warning: out && out.warning ? out.warning : undefined,
+  };
+}
+
 // 自动接管：浏览器开始任何 http(s) 下载时，交由乐乐下载器接管（类似 IDM 体验）。
 // 通用分支带浏览器请求上下文（Anubis 反爬站点如维基文库导出必需）；
 // WeTransfer 原生下载（/download/ 代理）额外带浏览器头，确保 App 端能真正下到正确文件。
@@ -547,29 +669,18 @@ chrome.downloads.onCreated.addListener((item) => {
 
   const filename = item.filename || fallbackFilenameFromUrl(item.url) || item.url;
 
-  // WeTransfer 原生下载：带浏览器头接管（含去重冷却）
+  // WeTransfer 原生下载：复用官方解析链路拿全新直链 + 真文件名（含去重冷却）
   if (isWetransferDownloadUrl(item.url)) {
-    console.log('[乐乐] 检测到 WeTransfer 下载，尝试带浏览器头接管：', item.url);
-    // 去重冷却：1.5s 内同一 URL 不重复接管，避免与 content-script 的 share-link 路径叠加
+    console.log('[乐乐] 检测到 WeTransfer 下载，改用官方解析链路接管：', item.url);
+    // 去重冷却：1.5s 内同一代理 URL 不重复接管，避免与 content-script 的 share-link 路径叠加
     if (isWetransferCaptureCooling(item.url)) {
       console.log('[乐乐] WeTransfer 接管冷却中，跳过重复触发：', item.url);
       return;
     }
-    // 组装浏览器头（UA/Referer/Origin/Cookie）后下发；组装失败则回退无头接管
-    buildWetransferHeaders().then((headers) => {
-      sendToLeleDownload(item.url, headers).then((res) => {
-        if (res.ok) {
-          try {
-            chrome.downloads.cancel(item.id);
-            chrome.downloads.erase({ id: item.id });
-          } catch (_) { /* Firefox 部分版本 cancel 行为差异，忽略 */ }
-          notify('乐乐下载器已接管 WeTransfer：' + filename);
-        }
-        // 未成功（App 离线 / 接管失败）：保持浏览器原生下载，不取消
-      });
-    }).catch((e) => {
-      console.log('[乐乐] WeTransfer 头组装失败，回退无头接管：', e);
-      sendToLeleDownload(item.url);
+    // 解析链路异步（API 两跳 + 下发）；内部已对失败兜底，这里再兜一层 catch，
+    // 保证 listener 不抛未捕获异常，且任何异常都保留浏览器原生下载不误伤。
+    handleWetransferCapture(item).catch((e) => {
+      console.log('[乐乐] WeTransfer 接管异常，保留浏览器下载：', e);
     });
     return;
   }

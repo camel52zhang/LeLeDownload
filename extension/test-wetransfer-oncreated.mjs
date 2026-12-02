@@ -11,6 +11,11 @@
 // buildWetransferHeaders 依赖 chrome.cookies.getAll，本测试以 globalThis.chrome 打桩模拟。
 //
 // 运行： node --test extension/test-wetransfer-oncreated.mjs
+//
+// 注意（2026-12 接管修复后）：本文件是「旧接管逻辑的历史副本回归」，只覆盖 URL 判定 /
+// 头组装 / 冷却 / “App 确认接收才 cancel”这一层语义。onCreated 的 WeTransfer 分支已改为
+// 复用官方解析链路（官方直链 + 真文件名，绝不下发一次性代理 URL），其**真源码**行为测试
+// 见 test-wetransfer-source.mjs 末尾的「[实源][接管]」用例组，避免副本与真实行为脱节。
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
