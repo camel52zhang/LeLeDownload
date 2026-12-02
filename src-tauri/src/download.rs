@@ -877,7 +877,7 @@ impl DownloadManager {
                 speed_limit,
                 client,
                 task.headers.clone(),
-                db,
+                db.clone(),
             ).await;
 
             // 释放并发名额并唤醒等待者
@@ -900,10 +900,7 @@ impl DownloadManager {
                     top.clone()
                 };
                 let err_msg = finalize_download_error(&top, &full);
-                if let Some(t) = tasks.write().await.get_mut(&task_id) {
-                    t.status = DownloadStatus::Failed;
-                    t.error = Some(err_msg.clone());
-                }
+                mark_failed_and_persist(&tasks, &db, &task_id, err_msg.clone()).await;
                 let _ = app_handle.emit("download-failed", (&task_id, err_msg));
             }
         });
@@ -1173,21 +1170,18 @@ impl DownloadManager {
                     total_size,
                     downloaded_total.load(Ordering::Relaxed),
                 );
-                if let Some(t) = tasks.write().await.get_mut(&task_id) {
-                    t.status = DownloadStatus::Completed;
-                    t.completed_at = Some(chrono::Utc::now().to_rfc3339());
-                    t.total_size = final_total;
-                    t.downloaded_size = final_downloaded;
-                    t.progress = 100.0;
-                }
+                mark_completed_and_persist(&tasks, &db, &task_id, final_total, final_downloaded).await;
                 let _ = app_handle.emit("download-completed", &task_id);
                 tracing::info!("Multi-thread download completed: {}", task_id);
             } else {
                 // 修复(P1)：单分片失败不删除其它已下载分片，重试时可续传，避免一次网络抖动全员作废
-                if let Some(t) = tasks.write().await.get_mut(&task_id) {
-                    t.status = DownloadStatus::Failed;
-                    t.error = Some("One or more chunks failed".to_string());
-                }
+                mark_failed_and_persist(
+                    &tasks,
+                    &db,
+                    &task_id,
+                    "One or more chunks failed".to_string(),
+                )
+                .await;
                 let _ = app_handle.emit("download-failed", (&task_id, "Chunk download failed".to_string()));
             }
 
@@ -1510,13 +1504,7 @@ impl DownloadManager {
         // downloaded_size 采用实际字节数，不再覆盖成 total_size（旧代码在无
         // content-length 时把实际字节冲成 0，UI 显示「0 B 已完成」）。
         let (final_total, final_downloaded) = finalize_downloaded_sizes(total_size, downloaded);
-        if let Some(t) = tasks.write().await.get_mut(&task_id) {
-            t.status = DownloadStatus::Completed;
-            t.completed_at = Some(chrono::Utc::now().to_rfc3339());
-            t.total_size = final_total;
-            t.downloaded_size = final_downloaded;
-            t.progress = 100.0;
-        }
+        mark_completed_and_persist(&tasks, &db, &task_id, final_total, final_downloaded).await;
 
         let _ = app_handle.emit("download-completed", &task_id);
 
@@ -1659,8 +1647,18 @@ impl DownloadManager {
         Ok(())
     }
 
-    /// 把已持久化的历史任务重新写回内存管理器（重启恢复用）
-    pub async fn restore_task(&self, task: DownloadTask) {
+    /// 把已持久化的历史任务重新写回内存管理器（重启恢复用）。
+    ///
+    /// **双保险**：即便调用方忘了归一状态，这里也强制把非终态任务降级为 failed，
+    /// 保证内存中永远不存在「看起来像待下载」的任务（pending 是自动恢复逻辑最爱的
+    /// 状态值，历史上正是它让「下载记忆」变成批量重下的隐患）。
+    pub async fn restore_task(&self, mut task: DownloadTask) {
+        if normalize_restored_status(&mut task) {
+            tracing::warn!(
+                "restore_task 收到非终态任务 {}（调用方应先在启动处归一），已强制置为 failed",
+                task.id
+            );
+        }
         self.tasks.write().await.insert(task.id.clone(), task.clone());
         self.cancel_flags.write().await.insert(task.id.clone(), Arc::new(AtomicBool::new(false)));
     }
@@ -1900,6 +1898,85 @@ fn finalize_download_error(top: &str, full_chain: &str) -> String {
         top.to_string()
     } else {
         classified
+    }
+}
+
+/// 把任务终态写回 SQLite（失败只记日志，不影响下载结果本身）。
+///
+/// **为什么必须有（2026-12-02 修）**：此前 `update_task` 只在「暂停」命令里被调用，
+/// 下载**完成/失败从不落库**，于是每一条历史记录永远停在 `insert_task` 那一刻的
+/// `pending` + `total_size=0`。现场实证：用户报「重装后以前的下载记忆被重新拉取并
+/// 依次下载」，只读打开 `%LOCALAPPDATA%\lele_download\downloads.db` 看到唯一一行
+/// 已成功下载完的任务仍是 `pending`。
+/// `pending` 语义就是「待下载」，是最危险的状态值——任何恢复/续传逻辑都会把整份
+/// 历史当成待办。所以终态必须落库：completed 之后不可能再被恢复，failed 也不会。
+async fn persist_task(db: &Option<Arc<TokioRwLock<Database>>>, task: &DownloadTask) {
+    if let Some(db) = db.as_ref() {
+        if let Err(e) = db.write().await.update_task(task) {
+            tracing::warn!("persist task {} failed: {}", task.id, e);
+        }
+    }
+}
+
+/// 统一的「完成」收尾：内存置 `Completed`（含字节数校正）+ 落库。
+/// 单线程 / 多线程两条路径共用，避免只改一处、另一处继续漏写（历史 bug 成因）。
+async fn mark_completed_and_persist(
+    tasks: &Arc<TokioRwLock<HashMap<String, DownloadTask>>>,
+    db: &Option<Arc<TokioRwLock<Database>>>,
+    task_id: &str,
+    final_total: u64,
+    final_downloaded: u64,
+) {
+    let completed = {
+        let mut guard = tasks.write().await;
+        guard.get_mut(task_id).map(|t| {
+            t.status = DownloadStatus::Completed;
+            t.completed_at = Some(chrono::Utc::now().to_rfc3339());
+            t.total_size = final_total;
+            t.downloaded_size = final_downloaded;
+            t.progress = 100.0;
+            t.clone()
+        })
+    };
+    if let Some(t) = completed {
+        persist_task(db, &t).await;
+    }
+}
+
+/// 统一的「失败」收尾：内存置 `Failed` + 记录错误文案 + 落库。
+async fn mark_failed_and_persist(
+    tasks: &Arc<TokioRwLock<HashMap<String, DownloadTask>>>,
+    db: &Option<Arc<TokioRwLock<Database>>>,
+    task_id: &str,
+    err: String,
+) {
+    let failed = {
+        let mut guard = tasks.write().await;
+        guard.get_mut(task_id).map(|t| {
+            t.status = DownloadStatus::Failed;
+            t.error = Some(err);
+            t.clone()
+        })
+    };
+    if let Some(t) = failed {
+        persist_task(db, &t).await;
+    }
+}
+
+/// 启动恢复时的状态归一：把上次退出时未完成的 `downloading`/`pending` 降级为 `failed`。
+///
+/// 目的有二：① UI 不显示假的「进行中」进度；② **保证内存里不存在任何可被自动恢复的
+/// 非终态任务**——`pending` 一旦留在内存里，任何「扫描 pending 并开始」的逻辑都会
+/// 把历史全集重下一遍（用户明确要求「不要让它发生」）。
+/// 返回 `true` 表示状态被改写（调用方据此回写 DB）。
+/// `paused` 刻意不动：它是用户主动暂停的语义，且同样不会被自动开始。
+pub fn normalize_restored_status(task: &mut DownloadTask) -> bool {
+    if matches!(task.status, DownloadStatus::Downloading | DownloadStatus::Pending) {
+        task.status = DownloadStatus::Failed;
+        task.error = Some("应用重启，下载已中断（不会自动续传，可手动点「重试」）".to_string());
+        true
+    } else {
+        false
     }
 }
 
@@ -2528,6 +2605,115 @@ mod tests {
             assert!(!json.contains("SUPER_SECRET"), "敏感 Cookie 值不得泄露: {}", json);
             assert!(json.contains("\"source\""), "source 字段应可持久化: {}", json);
             assert!(json.contains("share-link"), "source 取值应保留: {}", json);
+        }
+
+        // ===== 重启恢复归一（BugFix 26.12.0203：杜绝「下载记忆被依次重下」）=====
+
+        fn mk_task(status: DownloadStatus) -> DownloadTask {
+            DownloadTask {
+                id: "t-norm".to_string(),
+                url: "https://example.com/a.bin".to_string(),
+                filename: "a.bin".to_string(),
+                total_size: 0,
+                downloaded_size: 0,
+                speed: 0.0,
+                status,
+                progress: 0.0,
+                thread_count: 1,
+                retry_count: 0,
+                max_retries: 3,
+                created_at: "2026-12-02T00:00:00Z".to_string(),
+                completed_at: None,
+                error: None,
+                save_path: "C:/tmp/a.bin".to_string(),
+                headers: None,
+                source: Some("direct".to_string()),
+            }
+        }
+
+        #[test]
+        fn test_normalize_restored_status_downgrades_non_terminal() {
+            // pending / downloading 是「可被自动恢复」的非终态，启动时必须降级为 failed
+            let mut pending = mk_task(DownloadStatus::Pending);
+            assert!(normalize_restored_status(&mut pending));
+            assert_eq!(pending.status, DownloadStatus::Failed);
+            assert!(
+                pending.error.as_deref().unwrap_or("").contains("应用重启"),
+                "错误文案应说明重启中断: {:?}", pending.error
+            );
+
+            let mut downloading = mk_task(DownloadStatus::Downloading);
+            assert!(normalize_restored_status(&mut downloading));
+            assert_eq!(downloading.status, DownloadStatus::Failed);
+        }
+
+        #[test]
+        fn test_normalize_restored_status_keeps_terminal_and_paused() {
+            // 终态与「用户主动暂停」不得被改写（幂等：第二次调用必须返回 false）
+            for st in [DownloadStatus::Completed, DownloadStatus::Failed, DownloadStatus::Paused] {
+                let mut t = mk_task(st.clone());
+                assert!(!normalize_restored_status(&mut t), "{:?} 不应被改写", st);
+                assert_eq!(t.status, st);
+                assert!(t.error.is_none(), "{:?} 不应被写入错误文案", st);
+            }
+        }
+
+        #[tokio::test]
+        async fn test_mark_completed_persists_to_db() {
+            // 核心回归：完成收尾必须落库。修复前引擎只改内存 + emit 事件，
+            // DB 行永远停在 insert 时的 pending（= 重启后被当成「待下载」）。
+            let db = Arc::new(TokioRwLock::new(Database::new_in_memory().unwrap()));
+            let mut task = mk_task(DownloadStatus::Pending);
+            task.id = "t-persist-done".to_string();
+            db.write().await.insert_task(&task).unwrap();
+            let tasks = Arc::new(TokioRwLock::new(HashMap::from([(
+                task.id.clone(),
+                task.clone(),
+            )])));
+
+            mark_completed_and_persist(&tasks, &Some(db.clone()), &task.id, 4096, 4096).await;
+
+            let mem = tasks.read().await;
+            assert_eq!(mem.get(&task.id).unwrap().status, DownloadStatus::Completed);
+            drop(mem);
+
+            let loaded = db.read().await.load_tasks().unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].status, DownloadStatus::Completed, "DB 必须落 completed");
+            assert_eq!(loaded[0].total_size, 4096);
+            assert_eq!(loaded[0].downloaded_size, 4096);
+            assert_eq!(loaded[0].progress, 100.0);
+            assert!(loaded[0].completed_at.is_some());
+        }
+
+        #[tokio::test]
+        async fn test_mark_failed_persists_to_db() {
+            let db = Arc::new(TokioRwLock::new(Database::new_in_memory().unwrap()));
+            let mut task = mk_task(DownloadStatus::Pending);
+            task.id = "t-persist-fail".to_string();
+            db.write().await.insert_task(&task).unwrap();
+            let tasks = Arc::new(TokioRwLock::new(HashMap::from([(
+                task.id.clone(),
+                task.clone(),
+            )])));
+
+            mark_failed_and_persist(&tasks, &Some(db.clone()), &task.id, "HTTP 404".to_string()).await;
+
+            let loaded = db.read().await.load_tasks().unwrap();
+            assert_eq!(loaded[0].status, DownloadStatus::Failed, "DB 必须落 failed");
+            assert_eq!(loaded[0].error.as_deref(), Some("HTTP 404"));
+        }
+
+        #[tokio::test]
+        async fn test_persist_noop_without_db() {
+            // db 为 None（早期调用/测试路径）时不得 panic，内存状态照常更新
+            let task = mk_task(DownloadStatus::Pending);
+            let tasks = Arc::new(TokioRwLock::new(HashMap::from([(
+                task.id.clone(),
+                task.clone(),
+            )])));
+            mark_completed_and_persist(&tasks, &None, &task.id, 10, 10).await;
+            assert_eq!(tasks.read().await.get(&task.id).unwrap().status, DownloadStatus::Completed);
         }
 
         // 以下 6 条分类用例统一走 `finalize_download_error`：

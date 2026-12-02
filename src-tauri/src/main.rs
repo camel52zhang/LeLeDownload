@@ -69,19 +69,27 @@ fn main() {
 
             // 载入历史任务；把中断中的 downloading/pending 标记为失败并同步修正 DB，
             // 避免重启后 UI 显示假的进行中进度。
+            // **铁律：启动时绝不自动开始任何历史任务。** 非终态一律降级为 failed，
+            // 用户必须手动点「重试」——否则重装/重启后会把整份历史「依次重下」一遍
+            // （2026-12-02 用户实测反馈）。
+            let mut normalized = 0usize;
             let restored: Vec<DownloadTask> = db
                 .load_tasks()
                 .unwrap_or_default()
                 .into_iter()
                 .map(|mut task| {
-                    if matches!(task.status, DownloadStatus::Downloading | DownloadStatus::Pending) {
-                        task.status = DownloadStatus::Failed;
-                        task.error = Some("应用重启，下载已中断".to_string());
+                    if download::normalize_restored_status(&mut task) {
                         let _ = db.update_task(&task);
+                        normalized += 1;
                     }
                     task
                 })
                 .collect();
+            tracing::info!(
+                "恢复历史任务 {} 条（其中 {} 条未完成→标记为 failed，不会自动重新下载）",
+                restored.len(),
+                normalized
+            );
 
             let db_arc = Arc::new(RwLock::new(db));
             app.manage(db_arc.clone());

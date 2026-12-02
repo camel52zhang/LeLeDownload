@@ -54,15 +54,8 @@ impl From<DownloadTask> for DownloadRecord {
 }
 
 impl Database {
-    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let db_path = Self::get_db_path()?;
-
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let conn = Connection::open(&db_path)?;
-
+    /// 建表（new / new_in_memory 共用，避免测试用 schema 与线上漂移）
+    fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute(
             "CREATE TABLE IF NOT EXISTS downloads (
                 id TEXT PRIMARY KEY,
@@ -81,9 +74,31 @@ impl Database {
             )",
             [],
         )?;
+        Ok(())
+    }
+
+    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let db_path = Self::get_db_path()?;
+
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let conn = Connection::open(&db_path)?;
+        Self::init_schema(&conn)?;
 
         tracing::info!("Database initialized at: {:?}", db_path);
 
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// 内存库，仅供单测（不写盘、不依赖用户目录）
+    #[cfg(test)]
+    pub fn new_in_memory() -> Result<Self, Box<dyn std::error::Error>> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -194,3 +209,105 @@ impl Database {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(id: &str, status: DownloadStatus) -> DownloadTask {
+        DownloadTask {
+            id: id.to_string(),
+            url: "https://example.com/f".to_string(),
+            filename: "f.bin".to_string(),
+            total_size: 0,
+            downloaded_size: 0,
+            speed: 0.0,
+            status,
+            progress: 0.0,
+            thread_count: 8,
+            retry_count: 0,
+            max_retries: 3,
+            created_at: "2026-12-02T00:00:00+00:00".to_string(),
+            completed_at: None,
+            error: None,
+            save_path: "D:/downloads/f.bin".to_string(),
+            headers: None,
+            source: Some("direct".to_string()),
+        }
+    }
+
+    #[test]
+    fn test_completed_status_survives_reload() {
+        // 回归守卫：完成态必须能落库并在重启后读回 completed —— 修复前引擎从不
+        // 调用 update_task，读回来永远是 insert 时的 pending（=被当成待下载）。
+        let db = Database::new_in_memory().unwrap();
+        let mut t = sample("a", DownloadStatus::Pending);
+        db.insert_task(&t).unwrap();
+
+        t.status = DownloadStatus::Completed;
+        t.total_size = 1234;
+        t.downloaded_size = 1234;
+        t.progress = 100.0;
+        t.completed_at = Some("2026-12-02T01:00:00+00:00".to_string());
+        db.update_task(&t).unwrap();
+
+        let loaded = db.load_tasks().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].status, DownloadStatus::Completed);
+        assert_eq!(loaded[0].total_size, 1234);
+        assert_eq!(loaded[0].downloaded_size, 1234);
+        assert!(loaded[0].completed_at.is_some());
+    }
+
+    #[test]
+    fn test_insert_only_leaves_pending_the_historical_bug() {
+        // 变异守卫：若引擎漏掉 update_task（历史 bug），读回的就是 pending。
+        // 这条用例把「漏写 = 待下载」的因果钉死，防止有人删掉落库调用。
+        let db = Database::new_in_memory().unwrap();
+        db.insert_task(&sample("b", DownloadStatus::Pending)).unwrap();
+        assert_eq!(db.load_tasks().unwrap()[0].status, DownloadStatus::Pending);
+    }
+
+    #[test]
+    fn test_failed_status_persisted() {
+        let db = Database::new_in_memory().unwrap();
+        let mut t = sample("c", DownloadStatus::Pending);
+        db.insert_task(&t).unwrap();
+        t.status = DownloadStatus::Failed;
+        t.error = Some("HTTP 404".to_string());
+        db.update_task(&t).unwrap();
+        let loaded = db.load_tasks().unwrap();
+        assert_eq!(loaded[0].status, DownloadStatus::Failed);
+        assert_eq!(loaded[0].error.as_deref(), Some("HTTP 404"));
+    }
+
+    #[test]
+    fn test_clear_completed_only_removes_completed_rows() {
+        let db = Database::new_in_memory().unwrap();
+        let mut done = sample("d", DownloadStatus::Pending);
+        db.insert_task(&done).unwrap();
+        done.status = DownloadStatus::Completed;
+        db.update_task(&done).unwrap();
+        db.insert_task(&sample("e", DownloadStatus::Failed)).unwrap();
+
+        db.clear_completed().unwrap();
+        let loaded = db.load_tasks().unwrap();
+        assert_eq!(loaded.len(), 1, "只应删掉 completed 行");
+        assert_eq!(loaded[0].id, "e");
+    }
+
+    #[test]
+    fn test_load_tasks_unknown_status_falls_back_to_pending() {
+        // 未知/脏状态值回落到 pending 是既有行为；启动归一（normalize_restored_status）
+        // 会把它降级为 failed，不会变成待下载。
+        let db = Database::new_in_memory().unwrap();
+        db.insert_task(&sample("f", DownloadStatus::Pending)).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("UPDATE downloads SET status = 'weird' WHERE id = 'f'", [])
+                .unwrap();
+        }
+        assert_eq!(db.load_tasks().unwrap()[0].status, DownloadStatus::Pending);
+    }
+}
+
