@@ -1,6 +1,6 @@
 {
     "productName": "LeLeDownload",
-    "version": "26.12.204",
+    "version": "26.12.205",
     "identifier": "com.lele.download",
     "build": {
         "beforeDevCommand": "npm run dev",

@@ -1,7 +1,7 @@
 {
   "name": "lele_download",
   "private": true,
-  "version": "26.12.204",
+  "version": "26.12.205",
   "type": "module",
   "scripts": {
     "dev": "vite",
