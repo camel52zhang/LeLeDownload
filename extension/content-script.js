@@ -302,4 +302,22 @@
 
   // 注入确认日志（仅调试可见，不影响功能）
   console.log('[乐乐] content-script 已注入 @ ' + (location.hostname || location.host || 'unknown') + '，开始嗅探分享链接真实文件请求');
+
+  // WeTransfer 落地页主动上报：页面 Download 按钮是 <a href> 直接导航（非 fetch/XHR），
+  // 上面的文件请求 hook 不命中；Chrome 对这类导航下载的 item.referrer 也不是落地页。
+  // 故注入时把当前落地页 /downloads/<tid>/<sh> 或 we.tl 短链写入 background 兜底缓存。
+  // 仅上报 URL，不短路、不篡改页面任何行为。
+  try {
+    var _href = location.href || '';
+    var _host = (location.hostname || '').toLowerCase();
+    var _isWt = _host === 'we.tl' || _host.endsWith('.we.tl') ||
+      _host === 'wetransfer.com' || _host.endsWith('.wetransfer.com');
+    var _isLanding = /\/downloads\/[^/?#]+\/[^/?#]+/.test(_href) ||
+      _host === 'we.tl' || _host.endsWith('.we.tl');
+    if (_isWt && _href && _isLanding) {
+      chrome.runtime.sendMessage({ type: 'wetransfer-landing', url: _href }, function () {
+        if (chrome.runtime.lastError) { /* 后台未就绪时静默忽略，不影响页面 */ }
+      });
+    }
+  } catch (_) { /* noop */ }
 })();

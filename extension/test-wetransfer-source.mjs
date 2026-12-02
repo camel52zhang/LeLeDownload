@@ -550,6 +550,10 @@ function loadCaptureImpl(overrides = {}) {
     extractFunction(BG, 'handleWetransferCapture'),
     'return { pickWetransferPageUrl, handleWetransferCapture };',
   ];
+  // 默认注入 chrome.tabs.query（MV3 回调式）返回空列表：未显式提供 tabs mock 的旧用例
+  // 走「查询无结果 → 放弃接管」路径，而不是因 chrome.tabs 缺失抛错被 catch 吞掉。
+  const chromeMock = Object.assign({}, overrides.chrome || {});
+  if (!chromeMock.tabs) chromeMock.tabs = { query: (info, cb) => cb([]) };
   const factory = new Function(
     'extractWeTransferIds', 'resolveWeTransfer', 'buildWetransferHeaders',
     'sendToLeleDownload', 'notify', 'chrome', 'recentWetransferLanding',
@@ -562,7 +566,7 @@ function loadCaptureImpl(overrides = {}) {
     overrides.buildWetransferHeaders || (async () => ({ 'User-Agent': 'UA' })),
     overrides.sendToLeleDownload || (async () => ({ ok: true })),
     overrides.notify || (() => {}),
-    overrides.chrome || {},
+    chromeMock,
     overrides.recentWetransferLanding || { url: '', at: Date.now() },
     overrides.WETRANSFER_LANDING_CACHE_MS || 10000,
     { log() {} }
@@ -832,4 +836,88 @@ test('[实源][接管] 取直链失败（warning）不得误判全量成功，�
   assert.deepEqual(cancelIds, [], '取直链失败时不得 cancel，否则用户点击的 A 会彻底丢失');
   assert.deepEqual(eraseIds, []);
   assert.ok(notes.some((m) => /保留浏览器下载/.test(m)), '通知应说明浏览器兜底：' + notes.join(' | '));
+});
+
+test('[实源][接管] rememberWetransferLanding 接受 we.tl 短链，忽略代理/伪装短链/畸形 URL', () => {
+  const cache = { url: '', at: 0 };
+  const remember = new Function(
+    'extractWeTransferIds', 'recentWetransferLanding',
+    extractFunction(BG, 'rememberWetransferLanding') + '\nreturn rememberWetransferLanding;'
+  )(IMPL.extractWeTransferIds, cache);
+  remember(SHORT);
+  assert.equal(cache.url, SHORT, 'we.tl 短链应写入兜底缓存（resolveWeTransfer 内部会展开）');
+  assert.ok(cache.at > 0);
+
+  cache.url = '';
+  cache.at = 0;
+  remember(PROXY_URL);
+  remember('https://we.tl.evil.com/t/fake');
+  remember('not a url');
+  remember(null);
+  assert.equal(cache.url, '', '代理 URL / 伪装短链 / 畸形输入不应污染兜底缓存');
+});
+
+test('[实源][接管] referrer 与缓存双缺时从 tabs 兜底找到落地页并成功接管', async () => {
+  const sends = [];
+  const cancelIds = [];
+  const queries = [];
+  const { handleWetransferCapture } = loadCaptureImpl({
+    resolveWeTransfer: async (url) => {
+      assert.equal(url, LONG, '应使用 tabs 兜底拿到的落地页（且优先 active 标签页）');
+      return { files: [{ name: 'from-tab.xlsx', url: 'https://cdn/from-tab.xlsx' }] };
+    },
+    sendToLeleDownload: async (url, headers, filename) => {
+      sends.push({ url, headers, filename });
+      return { ok: true };
+    },
+    chrome: {
+      tabs: {
+        query: (info, cb) => {
+          queries.push(info);
+          cb([
+            { url: 'https://we.tl/t-other', active: false },
+            { url: 'chrome://extensions', active: false },
+            { url: PROXY_URL, active: false },
+            { url: LONG, active: true },
+          ]);
+        },
+      },
+      downloads: { cancel: (id) => cancelIds.push(id), erase: () => {} },
+    },
+  });
+  const out = await handleWetransferCapture({ id: 88, url: PROXY_URL, referrer: '' });
+  assert.equal(queries.length, 1, 'referrer/缓存双缺时应发起一次 tabs 查询');
+  assert.deepEqual(queries[0].url, [
+    'https://we.tl/*',
+    'https://*.we.tl/*',
+    'https://wetransfer.com/downloads/*',
+    'https://*.wetransfer.com/downloads/*',
+  ], '应只查询 we.tl / wetransfer.com/downloads 标签页');
+  assert.notEqual(out.abandoned, true, '不应放弃接管');
+  assert.equal(out.ok, true);
+  assert.equal(out.pageUrl, LONG);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].filename, 'from-tab.xlsx');
+  assert.deepEqual(cancelIds, [88]);
+});
+
+test('[实源][接管] tabs 查询抛错时降级放弃接管，不抛异常', async () => {
+  let resolveCalled = 0;
+  let sent = 0;
+  const notes = [];
+  const { handleWetransferCapture } = loadCaptureImpl({
+    resolveWeTransfer: async () => { resolveCalled++; return { files: [] }; },
+    sendToLeleDownload: async () => { sent++; return { ok: true }; },
+    notify: (m) => notes.push(m),
+    chrome: {
+      tabs: { query: () => { throw new Error('tabs permission denied'); } },
+      downloads: { cancel() {}, erase() {} },
+    },
+  });
+  const out = await handleWetransferCapture({ id: 99, url: PROXY_URL, referrer: '' });
+  assert.equal(out.abandoned, true, '查询异常应降级为放弃接管');
+  assert.equal(out.ok, false);
+  assert.equal(resolveCalled, 0, '异常路径不得发起解析');
+  assert.equal(sent, 0, '异常路径不得下发代理 URL');
+  assert.ok(notes.some((m) => /找不到来源页面/.test(m)), '应有放弃接管的通知：' + notes.join(' | '));
 });

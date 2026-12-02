@@ -472,14 +472,23 @@ function isWetransferCaptureCooling(url) {
   return false;
 }
 
-// 最近一次识别到的 WeTransfer 落地页 URL（/downloads/<tid>/<sh>），作为 onCreated 时
-// item.referrer 缺失的兜底。带 10s 时间窗且**一次性消费**，避免把过期/错配的分享当成
-// 当前下载源（连续打开 A、B 两个分享且 B 的 referrer 缺失时，绝不能错配到 A）。
-// 写入方：content-script 上报的 share-link 头 Referer（同一落地页常同时触发两条路径）。
+// 最近一次识别到的 WeTransfer 落地页 URL（/downloads/<tid>/<sh> 或 we.tl 短链），作为
+// onCreated 时 item.referrer 缺失的兜底。带 10s 时间窗且**一次性消费**，避免把过期/错配的
+// 分享当成当前下载源（连续打开 A、B 两个分享且 B 的 referrer 缺失时，绝不能错配到 A）。
+// 写入方：content-script 上报的 share-link 头 Referer，以及注入时主动上报的落地页 URL。
 const recentWetransferLanding = { url: '', at: 0 };
 const WETRANSFER_LANDING_CACHE_MS = 10000;
 function rememberWetransferLanding(url) {
-  if (!extractWeTransferIds(url)) return;
+  let usable = !!extractWeTransferIds(url);
+  if (!usable) {
+    // we.tl 短链也是合法解析源（resolveWeTransfer 内部会展开为落地页）。
+    // 仅精确匹配 we.tl / *.we.tl；畸形 URL 与一次性流式代理 URL 仍被忽略。
+    try {
+      const h = new URL(url).hostname.toLowerCase();
+      usable = h === 'we.tl' || h.endsWith('.we.tl');
+    } catch (_) { /* 畸形 URL：忽略，不污染兜底缓存 */ }
+  }
+  if (!usable) return;
   recentWetransferLanding.url = url;
   recentWetransferLanding.at = Date.now();
 }
@@ -563,8 +572,10 @@ async function handleGenericCapture(item, filename) {
       chrome.downloads.erase({ id: item.id });
     } catch (_) { /* Firefox 部分版本 cancel 行为差异，忽略 */ }
     notify('乐乐下载器已接管：' + filename);
+  } else {
+    // 未成功（App 离线 / 接管失败）：保持浏览器原生下载，不取消，并明确告知用户便于自诊。
+    notify('乐乐下载器未接收，已保留浏览器下载：' + ((res && res.msg) || '请确认应用已运行'));
   }
-  // 未成功（App 离线）：保持浏览器原生下载，不取消
   return res;
 }
 
@@ -578,14 +589,48 @@ async function handleGenericCapture(item, filename) {
 async function handleWetransferCapture(item) {
   const cached = (Date.now() - recentWetransferLanding.at < WETRANSFER_LANDING_CACHE_MS)
     ? recentWetransferLanding.url : '';
-  const pageUrl = pickWetransferPageUrl(item.referrer, cached);
+  let pageUrl = pickWetransferPageUrl(item.referrer, cached);
   // 一次性消费：无论来自 referrer 还是缓存，取到落地页后立即清空缓存。
   // 否则同一窗口内打开下一个分享且 referrer 缺失时会错配到上一个分享，
   // 进而取消掉新分享的浏览器下载，造成下错文件。
   recentWetransferLanding.url = '';
   recentWetransferLanding.at = 0;
+
+  // 兜底：用户点 Download 是落地页 <a href> 直接导航，不走 fetch/XHR，content-script 抓不到；
+  // Chrome 对这种导航下载的 item.referrer 也不是落地页，故上面两条老来源都会断。
+  // 此时从已打开的标签页里找 we.tl / wetransfer.com/downloads 页面作为解析源。
+  // MV3 的 chrome.tabs.query 是回调式 API，用 Promise 包装；任何异常都降级到放弃接管，
+  // 绝不让 onCreated listener 抛未捕获异常。
   if (!pageUrl) {
-    console.log('[乐乐] WeTransfer 接管：referrer 与缓存均无落地页，放弃接管，保留浏览器下载：', item.url);
+    try {
+      const tabs = await new Promise((resolve, reject) => {
+        chrome.tabs.query({
+          url: [
+            'https://we.tl/*',
+            'https://*.we.tl/*',
+            'https://wetransfer.com/downloads/*',
+            'https://*.wetransfer.com/downloads/*',
+          ],
+        }, (list) => {
+          if (chrome.runtime && chrome.runtime.lastError) reject(chrome.runtime.lastError);
+          else resolve(list || []);
+        });
+      });
+      // 优先 active 标签页（用户当前所在的分享页），再按原始顺序遍历。
+      const ordered = (tabs || []).slice().sort(
+        (a, b) => ((b && b.active) ? 1 : 0) - ((a && a.active) ? 1 : 0)
+      );
+      for (const tab of ordered) {
+        const picked = pickWetransferPageUrl(tab && tab.url, '');
+        if (picked) { pageUrl = picked; break; }
+      }
+    } catch (e) {
+      console.log('[乐乐] WeTransfer 标签页兜底查询失败，降级放弃接管：', e);
+    }
+  }
+
+  if (!pageUrl) {
+    console.log('[乐乐] WeTransfer 接管：referrer、缓存与标签页均无落地页，放弃接管，保留浏览器下载：', item.url);
     notify('WeTransfer 接管失败：找不到来源页面，已保留浏览器下载');
     return { ok: false, abandoned: true };
   }
@@ -714,6 +759,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     handleShareLink(message).then((ok) => {
       try { sendResponse({ ok: ok }); } catch (_) { /* content-script 用回调忽略响应 */ }
     });
+    return true; // 保持消息通道异步响应
+  }
+  // WeTransfer 落地页主动上报（content-script 注入时上报 location.href）：
+  // 写入兜底缓存，供 onCreated 在 item.referrer 缺失时找到官方解析源。
+  if (message && message.type === 'wetransfer-landing') {
+    rememberWetransferLanding(message.url);
+    sendResponse({ ok: true });
     return true; // 保持消息通道异步响应
   }
 });
