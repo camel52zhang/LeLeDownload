@@ -3,7 +3,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { computeVersionInfo } from './set-version.mjs';
-import { buildLatest, displayFromSemver as displayFromSemverGen, assertTagMatchesDisplay } from './gen-latest-json.mjs';
+import {
+  buildLatest,
+  displayFromSemver as displayFromSemverGen,
+  assertTagMatchesDisplay,
+  resolveVersionPair,
+} from './gen-latest-json.mjs';
 import { readDisplayFromVersionTs } from './post-build.mjs';
 
 // 反推函数（与 post-build.mjs 的 displayFromSemver 同逻辑，独立实现做交叉验证）
@@ -166,3 +171,64 @@ test('tag 校验：无 v 前缀（分支名/空 tag）跳过校验不抛', () =>
   assert.doesNotThrow(() => assertTagMatchesDisplay('main', '26.12.0202'));
   assert.doesNotThrow(() => assertTagMatchesDisplay('', '26.12.0202'));
 });
+
+// ---- resolveVersionPair：把 main() 里的一致性校验抽成可执行函数，堵住「只测纯函数」的盲区 ----
+// 历史上 QA 变异「整段删掉 main() 的一致性校验」单测全绿，因为这些校验从未被执行过。
+
+const tsText = (v) => `// 应用版本号（显示用，与 tauri.conf.json 的 semver 对应）\nexport const APP_VERSION = '${v}';\n`;
+const confText = (v) => JSON.stringify({ version: v, productName: 'LeLeDownload' });
+
+test('resolveVersionPair：display 与 semver 匹配时原样返回（首包与当日第2次）', () => {
+  assert.deepEqual(
+    resolveVersionPair({ versionTsText: tsText('26.12.02'), tauriConfText: confText('26.12.201') }),
+    { display: '26.12.02', semver: '26.12.201' }
+  );
+  assert.deepEqual(
+    resolveVersionPair({ versionTsText: tsText('26.12.0202'), tauriConfText: confText('26.12.202') }),
+    { display: '26.12.0202', semver: '26.12.202' }
+  );
+});
+
+test('resolveVersionPair：错配必须抛错（变异守卫：删掉一致性校验本用例立刻变红）', () => {
+  // 场景：src/version.ts 已是第2次的 26.12.0202，但 tauri.conf.json 忘了改 / 还是首包 26.12.201。
+  // 若不拦，latest.json 会写 version=26.12.201 + exe=...v26.12.0202...，updater 判定无更新。
+  assert.throws(
+    () => resolveVersionPair({ versionTsText: tsText('26.12.0202'), tauriConfText: confText('26.12.201') }),
+    /版本错配/,
+    'display 与 semver 错配必须拦截'
+  );
+  // 反向错配：semver 是第2次但 display 还是首包
+  assert.throws(
+    () => resolveVersionPair({ versionTsText: tsText('26.12.02'), tauriConfText: confText('26.12.202') }),
+    /版本错配/
+  );
+  // 旧版本戳（26.12.3 这种非 DD*100+seq 格式）反推不出 display，必须被判错配
+  assert.throws(
+    () => resolveVersionPair({ versionTsText: tsText('26.12.03'), tauriConfText: confText('26.12.3') }),
+    /版本错配/
+  );
+});
+
+test('resolveVersionPair：缺 APP_VERSION / 缺 version 时给明确错误', () => {
+  assert.throws(
+    () => resolveVersionPair({ versionTsText: 'export const OTHER = 1;\n', tauriConfText: confText('26.12.201') }),
+    /未找到 APP_VERSION/
+  );
+  assert.throws(
+    () => resolveVersionPair({ versionTsText: tsText('26.12.02'), tauriConfText: JSON.stringify({ productName: 'x' }) }),
+    /未找到 version/
+  );
+});
+
+test('resolveVersionPair：与 computeVersionInfo 输出闭环（多日多次出包全不抛）', () => {
+  for (const [yy, mm, dd, seq] of [
+    ['26','12','2',1], ['26','12','2',2], ['26','12','2',9], ['26','12','3',1], ['27','1','5',6],
+  ]) {
+    const info = computeVersionInfo(yy, mm, dd, seq);
+    assert.deepEqual(
+      resolveVersionPair({ versionTsText: tsText(info.display), tauriConfText: confText(info.semver) }),
+      { display: info.display, semver: info.semver }
+    );
+  }
+});
+

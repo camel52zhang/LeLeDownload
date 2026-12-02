@@ -56,14 +56,19 @@ export function assertTagMatchesDisplay(tag, display) {
   throw new Error(`tag=${tag} 与版本戳 display=${display} 不一致，是否在本地 commit 版本戳前就打了 tag？`);
 }
 
-function main() {
-  // 显示串来自 src/version.ts（set-version.mjs 写入）；semver 来自 tauri.conf.json。
-  const ts = fs.readFileSync(path.join(root, 'src/version.ts'), 'utf8');
-  const m = ts.match(/APP_VERSION\s*=\s*'([^']+)'/);
+// 纯函数：从两份文件文本里解析并交叉校验（display, semver）。
+// 抽出来是为了让「一致性校验」本身可被单测直接执行 —— 只测纯函数 displayFromSemver
+// 时，把 main() 里的 if 判断整段删掉单测依然全绿（历史盲区）。
+// 入参为文本而非路径，便于测试注入；解析失败一律抛错。
+export function resolveVersionPair({ versionTsText, tauriConfText }) {
+  const m = String(versionTsText || '').match(/APP_VERSION\s*=\s*'([^']+)'/);
   const display = m ? m[1] : '';
-  const semver = JSON.parse(fs.readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8')).version;
   if (!display) {
     throw new Error('src/version.ts 未找到 APP_VERSION');
+  }
+  const semver = JSON.parse(String(tauriConfText || '{}')).version;
+  if (!semver) {
+    throw new Error('src-tauri/tauri.conf.json 未找到 version');
   }
 
   // 一致性校验：semver 反推的显示串必须与 version.ts 完全一致。
@@ -73,6 +78,15 @@ function main() {
     throw new Error(`版本错配：tauri.conf.json version=${semver} 反推 display=${expected || '(无法反推)'}，` +
       `但 src/version.ts display=${display}`);
   }
+  return { display, semver };
+}
+
+function main() {
+  // 显示串来自 src/version.ts（set-version.mjs 写入）；semver 来自 tauri.conf.json。
+  const { display, semver } = resolveVersionPair({
+    versionTsText: fs.readFileSync(path.join(root, 'src/version.ts'), 'utf8'),
+    tauriConfText: fs.readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'),
+  });
 
   // tag 校验：拦截本地忘 commit 版本戳就打 tag 的静默漂移（tag 标 v26.12.0202 但 commit 里还是首包戳）。
   // 沿用外层 try/catch → exit(1)，让 CI 直接失败而非产出永不提示更新的包。
