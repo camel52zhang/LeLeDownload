@@ -1,5 +1,11 @@
 name: Release
 
+# 发版铁律：先在本地 `node scripts/set-version.mjs --seq N` 写入版本戳 → 构建并 commit 源码
+# （tauri.conf.json / Cargo.toml / Cargo.lock / package.json / src/version.ts）→ 打 tag → push。
+# 同日多次出包：首包 tag 用 vYY.MM.DD（如 v26.12.02），第 2 次起用 vYY.MM.DDNN
+# （如 v26.12.0202），与 src/version.ts 的 APP_VERSION 一致。
+# CI 不再推导/覆盖版本：信任 commit 里的版本戳，只负责构建、重命名、生成 latest.json。
+
 on:
   push:
     tags:
@@ -27,12 +33,15 @@ jobs:
 
       - run: npm install
 
-      # 自动按当天日期设版本号 + 构建 + 重命名为 LeLeDownload_vYYMMDD_x64-setup.exe
-      - name: Build (auto version + rename)
+      # 信任 commit 里的版本戳：切勿在此调用 set-version（会把同日第 N 次覆盖成当日首包）。
+      # CI 有签名私钥，tauri build 会生成 .sig；post-build.mjs 按 display 重命名 exe/sig。
+      - name: Build (信任 commit 版本戳)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri:build
+        run: |
+          node_modules/.bin/tauri.cmd build
+          node scripts/post-build.mjs
 
       # 生成 updater 用的 latest.json（url 自动用 ${{ github.repository }}）
       - name: Generate latest.json
