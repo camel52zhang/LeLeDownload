@@ -961,6 +961,22 @@ impl DownloadManager {
         }
 
         tracing::info!("File size: {}, Accept ranges: {}", total_size, accept_ranges);
+
+        // 「其实早就下完了」提前判定（2026-12-02 用户实测触发）：目标文件长度 == 远端总长时
+        // 直接标记完成，不发任何 Range / 整段请求。典型场景：旧版本完成状态没落库，
+        // 重启后记录变 failed，用户点「重试」——本地文件其实是完整可用的。
+        if let Ok(meta) = fs::metadata(&save_path) {
+            if is_already_complete(meta.len(), total_size) {
+                tracing::info!(
+                    "目标文件已完整（{} B），直接标记完成，不再重复下载: {}",
+                    total_size,
+                    task_id
+                );
+                mark_completed_and_persist(&tasks, &db, &task_id, total_size, total_size).await;
+                let _ = app_handle.emit("download-completed", &task_id);
+                return Ok(());
+            }
+        }
         
         {
             let mut guard = tasks.write().await;
@@ -1247,7 +1263,37 @@ impl DownloadManager {
         } else {
             with_headers(client.get(&url), &headers)
         };
-        let response = request.send().await?;
+        let mut response = request.send().await?;
+
+        // 416 特判（2026-12-02 用户实测）：目标文件已存在且「已完整」时，resume_from 恰好
+        // 等于远端长度，`Range: bytes=<len>-` 的起点落在 EOF 之后 → 服务端返回 416。
+        // 实测 `media.neimanmarcus.com`（CloudFront）**不返回** `Content-Range: bytes */LEN`，
+        // 只有 49 字节的 text/html 错误页，无法直接比对。旧代码在这里直接判失败，
+        // 表现就是「一个早已下载完的任务，点重试永远 416」——用户点几次都失败。
+        // 处理：探一次 `Range: bytes=0-0` 拿远端总长；
+        //   - 等于本地长度 → 本地即完整文件，直接标记完成（不重复消耗流量）；
+        //   - 未知或不一致 → 丢掉本地残留，从头完整下载（正确性优先）。
+        if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_from > 0 {
+            let remote_len = Self::probe_total_len(&client, &url, &headers).await;
+            if remote_len == Some(resume_from) {
+                tracing::info!(
+                    "416 但本地文件已完整（{} B），直接标记完成: {}",
+                    resume_from,
+                    task_id
+                );
+                mark_completed_and_persist(&tasks, &db, &task_id, resume_from, resume_from).await;
+                let _ = app_handle.emit("download-completed", &task_id);
+                return Ok(());
+            }
+            tracing::warn!(
+                "416 且无法确认本地完整（remote={:?}, local={}），改为从头下载: {}",
+                remote_len,
+                resume_from,
+                task_id
+            );
+            resume_from = 0;
+            response = with_headers(client.get(&url), &headers).send().await?;
+        }
 
         // 修复(F1)：非 2xx 直接失败。旧代码不检查状态码，会把 4xx/5xx 错误页
         // （如 403 挑战页、404 页面）当文件流式写入并标记 Completed。
@@ -1824,6 +1870,30 @@ impl DownloadManager {
         (name, content_type)
     }
 
+    /// 探测远端资源总长度：优先 `Content-Range` 的 `/total`（206 有 `bytes 0-0/N`，
+    /// 部分服务的 416 会给 `bytes */N`），回退 `Content-Length`（服务器忽略 Range
+    /// 直接返回 200 时它就是全长）。网络失败/无任何线索 → None。
+    async fn probe_total_len(
+        client: &reqwest::Client,
+        url: &str,
+        headers: &Option<HashMap<String, String>>,
+    ) -> Option<u64> {
+        let resp = with_headers(client.get(url).header("Range", "bytes=0-0"), headers)
+            .send()
+            .await
+            .ok()?;
+        if let Some(cr) = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(n) = total_from_content_range(cr) {
+                return Some(n);
+            }
+        }
+        resp.content_length().filter(|n| *n > 0)
+    }
+
 }
 
 /// 把下载引擎里 reqwest 在「发送请求 / 连接」阶段抛出的英文错误，翻译成
@@ -1961,6 +2031,24 @@ async fn mark_failed_and_persist(
     if let Some(t) = failed {
         persist_task(db, &t).await;
     }
+}
+
+/// 目标文件是否**已经完整**：长度精确等于远端总长。
+/// `total_size == 0`（长度未知）时永远返回 false——不猜，交给真实下载路径判断。
+/// 用途：旧版本没把 completed 写库，重启后记录变 failed，用户点「重试」时，
+/// 本地其实已是完整文件；不做这个判定就会白发一堆 Range 请求（甚至撞 416）。
+fn is_already_complete(local_len: u64, total_size: u64) -> bool {
+    total_size > 0 && local_len == total_size
+}
+
+/// 从 `Content-Range` 解析资源总长度：`bytes 0-0/987211`、`bytes */987211` → `987211`。
+/// `bytes 0-0/*`（长度未知）、`/0` 或格式非法 → None。
+fn total_from_content_range(v: &str) -> Option<u64> {
+    let total = v.rsplit('/').next()?.trim();
+    if total == "*" {
+        return None;
+    }
+    total.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
 /// 启动恢复时的状态归一：把上次退出时未完成的 `downloading`/`pending` 降级为 `failed`。
@@ -2714,6 +2802,47 @@ mod tests {
             )])));
             mark_completed_and_persist(&tasks, &None, &task.id, 10, 10).await;
             assert_eq!(tasks.read().await.get(&task.id).unwrap().status, DownloadStatus::Completed);
+        }
+
+        // ===== 416 Range Not Satisfiable（BugFix 26.12.0204，用户实测「重试永远 416」）=====
+        // 现场：本地 nm_5721220_100880_z.jpg 已是完整的 987,211 B（=远端全长），
+        // 重试时 resume_from=987211 → `Range: bytes=987211-` 落在 EOF 之后 → 416，
+        // 且 CloudFront 的 416 **不带** `Content-Range: bytes */987211`（只有 49B 错误页），
+        // 旧代码无法判断「本地已完整」，只能报错。
+
+        #[test]
+        fn test_is_already_complete() {
+            // 精确相等才算完整；长度未知(0)、偏小、偏大都不算——偏大说明本地可能是别的内容，
+            // 宁可重下一遍也不能当成完成（否则留下错文件还以为成功）。
+            assert!(is_already_complete(987_211, 987_211));
+            assert!(!is_already_complete(987_211, 0), "远端长度未知时必须不猜");
+            assert!(!is_already_complete(582_327, 987_211), "偏小=未下完，应续传");
+            assert!(!is_already_complete(987_212, 987_211), "偏大=可疑，应重下");
+        }
+
+        #[test]
+        fn test_total_from_content_range() {
+            // 206 常规形态（实测：Range: bytes=0-0 → bytes 0-0/987211）
+            assert_eq!(total_from_content_range("bytes 0-0/987211"), Some(987211));
+            // 416 的 RFC 形态（部分服务会给）
+            assert_eq!(total_from_content_range("bytes */987211"), Some(987211));
+            // 长度未知 / 0 / 垃圾串 → None（不猜）
+            assert_eq!(total_from_content_range("bytes 0-0/*"), None);
+            assert_eq!(total_from_content_range("bytes 0-0/0"), None);
+            assert_eq!(total_from_content_range("garbage"), None);
+            assert_eq!(total_from_content_range(""), None);
+        }
+
+        #[test]
+        fn test_content_range_matches_local_size_means_complete() {
+            // 决策逻辑：remote == local → 判完成（不再下载）；不相等 → 从头重下。
+            // 用真实数字钉死：本地 987211 B，远端 987211 B → 完整。
+            let local = 987_211u64;
+            let remote = total_from_content_range("bytes 0-0/987211").unwrap();
+            assert_eq!(remote, local, "实测该图片远端全长就是 987211");
+            // 反向：远端变短（资源被替换）→ 不相等 → 走「从头下载」分支
+            let shorter = total_from_content_range("bytes 0-0/582327").unwrap();
+            assert_ne!(shorter, local);
         }
 
         // 以下 6 条分类用例统一走 `finalize_download_error`：
