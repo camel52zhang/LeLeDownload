@@ -422,6 +422,74 @@ fn export_extension_for(url: &str, content_type: Option<&str>) -> Option<&'stati
     if ext.is_empty() { None } else { Some(ext) }
 }
 
+/// `Content-Type` → 文件扩展名（白名单，第二套映射，与 `export_extension_for` 用途不同：
+/// 那个服务 Google Slides 导出格式，这个服务「URL 里没有扩展名」的普通下载）。
+///
+/// **为什么需要它**：图片 CDN / 动态变换站点（Cloudinary、Imgix、Shopify、Next.js
+/// image optimizer、AWS image optimization）的 URL 是「变换参数 + 资产 ID」，路径末段
+/// 天生没有点号，并且**不返回 content-disposition**；而同一 URL 因 `Accept` 不同会返回
+/// avif/webp/jpeg（响应头带 `vary: accept`），所以服务端也无法在路径里写死后缀。
+/// 实测样例（2026-12-02）：
+/// `https://media.neimanmarcus.com/f_auto,q_auto:low,ar_4:5,c_fill,dpr_2.0,w_1200/01/nm_5721220_100880_c`
+/// 带浏览器 Accept → `image/avif`(280KB)，不带 → `image/jpeg`(582KB)，两者都无
+/// `Content-Disposition`。此时唯一可靠的扩展名来源就是响应 `Content-Type`。
+///
+/// **刻意不收** `application/octet-stream`（不可判定，猜错比不猜更糟）与
+/// `text/html`（错误页 / 挑战页也长这样，给它命名成 .html 只会让排查更乱）。
+fn extension_for_content_type(content_type: Option<&str>) -> Option<&'static str> {
+    let ct = content_type?
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ext = match ct.as_str() {
+        // 图片：avif/webp 是 f_auto 协商最常见的结果，旧映射表里缺这两种
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/avif" => "avif",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "image/tiff" => "tiff",
+        "image/heic" => "heic",
+        "image/svg+xml" => "svg",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+        // 音视频
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" => "m4a",
+        "audio/ogg" => "ogg",
+        // 文档 / 归档 / 结构化文本
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "application/json" => "json",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "application/epub+zip" => "epub",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        _ => "",
+    };
+    if ext.is_empty() { None } else { Some(ext) }
+}
+
+/// 文件名没有扩展名时按 `Content-Type` 补一个；其余情况**原样返回**（保证既有行为零变化）。
+///
+/// 判定「有没有扩展名」用 `Path::extension()`：`nm_5721220_100880_c` → None（要补），
+/// `中山狼傳.epub` → Some("epub")（不动），`v1.2` → Some("2")（当已有后缀，不动，属可接受误差）。
+fn ensure_extension(name: &str, content_type: Option<&str>) -> String {
+    if name.is_empty() || Path::new(name).extension().is_some() {
+        return name.to_string();
+    }
+    match extension_for_content_type(content_type) {
+        Some(ext) => format!("{}.{}", name, ext),
+        None => name.to_string(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadConfig {
     pub max_threads: usize,
@@ -692,7 +760,10 @@ impl DownloadManager {
         // content-disposition，直接拿末段当文件名会存成乱码；扩展在解析阶段已经拿到
         // 真实文件名并展示在面板，这里把它透传下来最可靠。
         let filename = match pick_explicit_filename(filename.as_deref()) {
-            Some(n) => n,
+            // 无扩展名的显式名（扩展透传的、由 Chrome 从 URL 推导的名字，如
+            // `nm_5721220_100880_c`）按 content-type 补后缀——否则落盘就是无后缀
+            // 文件，用户只能手动改名。已有后缀（含网盘解析的中文真名）零改动。
+            Some(n) => self.append_extension_from_content_type(&url, &headers, n).await,
             None => self.extract_filename(&url, &headers).await?,
         };
 
@@ -1646,10 +1717,12 @@ impl DownloadManager {
 
         // 第一段：带调用方自定义头探测（分享链接场景的会话绑定资源必须带头才能拿到真实文件名）。
         // 部分服务器对 HEAD 返回 405/403，fallback 到 GET Range:0-0。
-        let mut filename = if one_shot {
-            None
+        // 同一次响应里顺带取 `content-type`：URL 没有扩展名的站点（图片 CDN 等）没有
+        // content-disposition，后缀只能从类型推。
+        let (mut filename, mut content_type) = if one_shot {
+            (None, None)
         } else {
-            self.probe_content_disposition_filename(url, headers).await
+            self.probe_filename_and_type(url, headers).await
         };
 
         // 第二段（修复 F3）：带头探测没拿到 content-disposition 时，用 client 原生 UA
@@ -1659,7 +1732,11 @@ impl DownloadManager {
         // 与 F1 重试同款前置条件：仅当用户头实际携带 UA 头时才值得再探
         // （主请求本就是原生 UA 时再探一次是重复请求，毫无意义）。
         if filename.is_none() && !one_shot && headers_have_user_agent(headers) {
-            filename = self.probe_content_disposition_filename(url, &None).await;
+            let (name2, ct2) = self.probe_filename_and_type(url, &None).await;
+            filename = name2;
+            if content_type.is_none() {
+                content_type = ct2;
+            }
         }
 
         if filename.is_none() {
@@ -1686,19 +1763,42 @@ impl DownloadManager {
 
         // 清洗：去除路径穿越与 Windows/macOS 非法字符，避免写出越界文件或非法名
         let cleaned = sanitize_filename(&filename.unwrap());
-        Ok(if cleaned.is_empty() { "download".to_string() } else { cleaned })
+        let cleaned = if cleaned.is_empty() { "download".to_string() } else { cleaned };
+        // 末段无扩展名（图片 CDN / 动态变换 URL）时按 content-type 补齐后缀
+        Ok(ensure_extension(&cleaned, content_type.as_deref()))
     }
 
-    /// 探测 URL 响应头中的 content-disposition 文件名（无则 None）。
-    /// 先 HEAD；HEAD 非 2xx 时 fallback GET Range:0-0（部分 CDN/对象存储对 HEAD
-    /// 返回 405/403）。GET fallback 的响应不论状态码都参与 disposition 解析
-    /// （与旧逻辑一致：403 等无 disposition 时由调用方走 URL 兜底链）。
-    /// 探测请求本身失败（网络错误等）返回 None，由调用方决定换 UA 再探或走兜底。
-    async fn probe_content_disposition_filename(
+    /// 显式文件名（浏览器扩展的 `item.filename`、网盘解析透传名）没有扩展名时，
+    /// 用一次轻量探测拿 `content-type` 补后缀。
+    ///
+    /// **为什么必须在显式名这条路也补**：浏览器点击下载时扩展传下来的名字是 Chrome
+    /// 从 URL 推导的（如 `nm_5721220_100880_c`），本身就没有点号；这条路径原先直接
+    /// 返回、完全跳过探测，于是落盘就是无后缀文件（用户得手动改名）。
+    /// 已有扩展名的名字一律不动，避免破坏网盘解析拿到的中文真实名（`xx.pdf`）。
+    /// 一次性签名 URL 不探测（token 会被消费），保持原样。
+    async fn append_extension_from_content_type(
         &self,
         url: &str,
         headers: &Option<HashMap<String, String>>,
-    ) -> Option<String> {
+        name: String,
+    ) -> String {
+        if Path::new(&name).extension().is_some() || is_one_shot_signed_url(url) {
+            return name;
+        }
+        let (_, ct) = self.probe_filename_and_type(url, headers).await;
+        ensure_extension(&name, ct.as_deref())
+    }
+
+    /// 探测一次响应头，同时返回 `(content-disposition 文件名, content-type)`。
+    /// 先 HEAD；HEAD 非 2xx 时 fallback GET Range:0-0（部分 CDN/对象存储对 HEAD
+    /// 返回 405/403）。GET fallback 的响应不论状态码都参与 disposition 解析
+    /// （与旧逻辑一致：403 等无 disposition 时由调用方走 URL 兜底链）。
+    /// 探测请求本身失败（网络错误等）返回 `(None, None)`，由调用方决定换 UA 再探或走兜底。
+    async fn probe_filename_and_type(
+        &self,
+        url: &str,
+        headers: &Option<HashMap<String, String>>,
+    ) -> (Option<String>, Option<String>) {
         let response = match with_headers(self.client.head(url), headers).send().await {
             Ok(r) if r.status().is_success() => r,
             _ => {
@@ -1707,17 +1807,23 @@ impl DownloadManager {
                     .await
                 {
                     Ok(r) => r,
-                    Err(_) => return None,
+                    Err(_) => return (None, None),
                 }
             }
         };
-        response
+        let name = response
             .headers()
             .get("content-disposition")
             .and_then(|v| v.to_str().ok())
             // 修复(P1)：优先 RFC 5987 filename*=UTF-8''... 以支持 Unicode 文件名，
             // 再回退到传统 filename="..."
-            .and_then(parse_content_disposition)
+            .and_then(parse_content_disposition);
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        (name, content_type)
     }
 
 }
@@ -1895,6 +2001,53 @@ mod tests {
         );
         // 无法识别
         assert_eq!(export_extension_for("https://example.com/a", Some("application/octet-stream")), None);
+    }
+
+    // ===== 无扩展名 URL 按 content-type 补后缀（BugFix 26.12.0202）=====
+    // 真实案例：media.neimanmarcus.com/f_auto,q_auto:low,.../nm_5721220_100880_c
+    // 路径末段无点号、响应无 content-disposition、同一 URL 因 Accept 返回 avif 或 jpeg。
+
+    #[test]
+    fn test_extension_for_content_type_new_image_formats() {
+        // 旧映射表缺的两种，正好是 f_auto 协商的结果
+        assert_eq!(extension_for_content_type(Some("image/avif")), Some("avif"));
+        assert_eq!(extension_for_content_type(Some("image/webp")), Some("webp"));
+        assert_eq!(extension_for_content_type(Some("image/gif")), Some("gif"));
+        // 大小写 / 分号参数 / 前后空白都要能识别
+        assert_eq!(extension_for_content_type(Some("IMAGE/AVIF; charset=binary")), Some("avif"));
+        assert_eq!(extension_for_content_type(Some("  image/jpeg  ")), Some("jpg"));
+        assert_eq!(extension_for_content_type(Some("image/jpg")), Some("jpg"));
+    }
+
+    #[test]
+    fn test_extension_for_content_type_rejects_ambiguous() {
+        // octet-stream 不可判定 → 不猜；text/html 是错误页/挑战页的常见类型 → 也不猜，
+        // 免得把垃圾存成 xxx.html 后更难排查
+        assert_eq!(extension_for_content_type(Some("application/octet-stream")), None);
+        assert_eq!(extension_for_content_type(Some("text/html; charset=utf-8")), None);
+        assert_eq!(extension_for_content_type(Some("")), None);
+        assert_eq!(extension_for_content_type(None), None);
+    }
+
+    #[test]
+    fn test_ensure_extension_appends_only_when_missing() {
+        // 核心回归：Neiman Marcus 图片 CDN，两种协商结果各自正确
+        assert_eq!(
+            ensure_extension("nm_5721220_100880_c", Some("image/avif")),
+            "nm_5721220_100880_c.avif"
+        );
+        assert_eq!(
+            ensure_extension("nm_5721220_100880_c", Some("image/jpeg")),
+            "nm_5721220_100880_c.jpg"
+        );
+        // 已有后缀：一字不改（中文网盘真名不能被动）
+        assert_eq!(ensure_extension("中山狼傳.epub", Some("image/jpeg")), "中山狼傳.epub");
+        assert_eq!(ensure_extension("FAR EAST FALL 2027.pptx", Some("application/pdf")), "FAR EAST FALL 2027.pptx");
+        // 类型不可判定 / 为空：保持原样（行为与修复前一致）
+        assert_eq!(ensure_extension("download", Some("application/octet-stream")), "download");
+        assert_eq!(ensure_extension("download", None), "download");
+        // 空名不做拼接
+        assert_eq!(ensure_extension("", Some("image/png")), "");
     }
 
     #[test]
