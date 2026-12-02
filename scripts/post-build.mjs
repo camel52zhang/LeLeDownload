@@ -60,7 +60,17 @@ function main() {
   const sig = files.find(f => f.startsWith('LeLeDownload_') && !f.startsWith('LeLeDownload_v') && f.endsWith('_x64-setup.exe.sig'));
 
   if (exe && exe !== newName) {
-    fs.renameSync(path.join(nsisDir, exe), path.join(nsisDir, newName));
+    // 防覆盖护栏：目标已存在说明「当日同序号」的包已发过（最典型：忘了传 --seq，
+    // 无参 set-version 又算出当日首包）。Windows 下 renameSync 会静默覆盖已发版安装包，
+    // 且 semver 不递增 → updater 无感知。这里直接拒绝，逼出 --seq 再出包。
+    const targetPath = path.join(nsisDir, newName);
+    if (fs.existsSync(targetPath)) {
+      console.error(`[post-build] 拒绝覆盖：${newName} 已存在（当日该序号已出过包）。`);
+      console.error('[post-build] 同日再次出包请先执行：node scripts/set-version.mjs --seq N（N=2/3/4...）');
+      console.error(`[post-build] 本次新产物仍在：${exe}`);
+      process.exit(1);
+    }
+    fs.renameSync(path.join(nsisDir, exe), targetPath);
     console.log(`[post-build] ${exe} -> ${newName}`);
   } else if (exe === newName) {
     console.log(`[post-build] already named ${newName}`);
