@@ -195,6 +195,43 @@ impl Database {
         Ok(tasks)
     }
 
+    /// 按 URL 查**最新一条已下载完成**的记录（扩展下发前的「这个文件是不是已经下过」判定用）。
+    ///
+    /// 只认 `status = 'completed'`：pending/failed/paused 都不算「下过」——failed 往往正是
+    /// 用户希望重下的场景，paused 则说明还有续传价值，用它们去拦会把正常下载挡掉。
+    /// 按 `completed_at` 倒序（同一 URL 可能有多条历史），取最新一条。
+    pub fn find_completed_by_url(&self, url: &str) -> Result<Option<DownloadRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, url, filename, total_size, downloaded_size, speed, status, progress, thread_count, created_at, completed_at, error, save_path
+                 FROM downloads
+                 WHERE url = ?1 AND status = 'completed'
+                 ORDER BY completed_at DESC, created_at DESC
+                 LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([url]).map_err(|e| e.to_string())?;
+        match rows.next().map_err(|e| e.to_string())? {
+            Some(row) => Ok(Some(DownloadRecord {
+                id: row.get(0).map_err(|e| e.to_string())?,
+                url: row.get(1).map_err(|e| e.to_string())?,
+                filename: row.get(2).map_err(|e| e.to_string())?,
+                total_size: row.get(3).map_err(|e| e.to_string())?,
+                downloaded_size: row.get(4).map_err(|e| e.to_string())?,
+                speed: row.get(5).map_err(|e| e.to_string())?,
+                status: row.get(6).map_err(|e| e.to_string())?,
+                progress: row.get(7).map_err(|e| e.to_string())?,
+                thread_count: row.get(8).map_err(|e| e.to_string())?,
+                created_at: row.get(9).map_err(|e| e.to_string())?,
+                completed_at: row.get(10).map_err(|e| e.to_string())?,
+                error: row.get(11).map_err(|e| e.to_string())?,
+                save_path: row.get(12).map_err(|e| e.to_string())?,
+            })),
+            None => Ok(None),
+        }
+    }
+
     pub fn delete_task(&self, id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM downloads WHERE id = ?1", [id])
@@ -294,6 +331,79 @@ mod tests {
         let loaded = db.load_tasks().unwrap();
         assert_eq!(loaded.len(), 1, "只应删掉 completed 行");
         assert_eq!(loaded[0].id, "e");
+    }
+
+    // ===== 按 URL 查「已下载完成」记录（扩展下发前去重用，BugFix 26.12.08）=====
+
+    fn completed_at_url(id: &str, url: &str, size: i64) -> DownloadTask {
+        let mut t = sample(id, DownloadStatus::Completed);
+        t.url = url.to_string();
+        t.total_size = size as u64;
+        t.downloaded_size = size as u64;
+        t.progress = 100.0;
+        t.completed_at = Some("2026-12-08T00:00:00+00:00".to_string());
+        t.save_path = format!("D:/downloads/{}.pdf", id);
+        t
+    }
+
+    #[test]
+    fn test_find_completed_by_url_hit() {
+        let db = Database::new_in_memory().unwrap();
+        let url = "https://example.com/F26103W142_REJECTED.pdf";
+        db.insert_task(&completed_at_url("h1", url, 9_032_629)).unwrap();
+
+        let got = db.find_completed_by_url(url).unwrap().expect("应命中该 URL 的完成记录");
+        assert_eq!(got.id, "h1");
+        assert_eq!(got.status, "completed");
+        assert_eq!(got.total_size, 9_032_629);
+        assert_eq!(got.save_path, "D:/downloads/h1.pdf");
+    }
+
+    #[test]
+    fn test_find_completed_by_url_miss_and_non_completed() {
+        let db = Database::new_in_memory().unwrap();
+        // 未命中：库里没有该 URL
+        assert!(db
+            .find_completed_by_url("https://example.com/never.pdf")
+            .unwrap()
+            .is_none());
+
+        // 同 URL 但状态不是 completed（failed / pending / paused）→ 一律不算「下过」
+        let url = "https://example.com/retry.pdf";
+        let mut failed = sample("f1", DownloadStatus::Failed);
+        failed.url = url.to_string();
+        db.insert_task(&failed).unwrap();
+        assert!(
+            db.find_completed_by_url(url).unwrap().is_none(),
+            "failed 记录不得被当作「已下载过」，否则用户永远重下不了"
+        );
+
+        let mut pending = sample("p1", DownloadStatus::Pending);
+        pending.url = url.to_string();
+        db.insert_task(&pending).unwrap();
+        assert!(db.find_completed_by_url(url).unwrap().is_none());
+
+        // 另一个 URL 的 completed 不应串味
+        db.insert_task(&completed_at_url("other", "https://example.com/other.pdf", 10))
+            .unwrap();
+        assert!(db.find_completed_by_url(url).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_find_completed_by_url_returns_latest_of_same_url() {
+        // 同一 URL 可能有多条历史（先完成后失败后重下成功）；按 completed_at 取最新一条。
+        let db = Database::new_in_memory().unwrap();
+        let url = "https://example.com/dup.pdf";
+        let mut older = completed_at_url("old", url, 100);
+        older.completed_at = Some("2026-11-11T08:34:00+00:00".to_string());
+        let mut newer = completed_at_url("new", url, 200);
+        newer.completed_at = Some("2026-12-08T12:45:00+00:00".to_string());
+        db.insert_task(&older).unwrap();
+        db.insert_task(&newer).unwrap();
+
+        let got = db.find_completed_by_url(url).unwrap().unwrap();
+        assert_eq!(got.id, "new", "应取最新完成的记录");
+        assert_eq!(got.total_size, 200);
     }
 
     #[test]

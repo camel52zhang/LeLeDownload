@@ -101,6 +101,11 @@ export function DownloadItem({ task, onPause, onResume, onCancel, onRemove }: Do
             {task.status === 'failed' && task.error && (
               <span className="text-xs text-red-500 flex-shrink-0 truncate" title={task.error}>{task.error}</span>
             )}
+            {/* 「本地已存在同大小文件，已跳过下载」时任务是 completed，必须把原因显示出来，
+                否则用户只看到一个凭空出现的完成项，不知道 App 其实没下载。 */}
+            {task.status === 'completed' && task.error && (
+              <span className="text-xs text-amber-500 flex-shrink-0 truncate" title={task.error}>{task.error}</span>
+            )}
           </div>
 
           {showProgress && (

@@ -31,6 +31,11 @@ const BROWSER_UA_STORAGE_KEY = 'lele_browser_ua';
 // 留 192 字节余量；超限则放弃接管（见 planGenericCapture），保留浏览器原生下载。
 const MAX_COOKIE_HEADER_BYTES = 8000;
 
+// 「该 URL 是否已下载过」只读查询的等待上限（毫秒）。
+// 这个查询是纯优化（省掉一次重复下载），绝不能拖慢或阻断正常接管：
+// 超时/网络错误/非法响应一律当作「没下过」（fail-open），照常下发 App。
+const ALREADY_DOWNLOADED_TIMEOUT_MS = 800;
+
 // 自动接管开关（由 popup 设置，存于 chrome.storage.local.autoCapture）
 let autoCapture = true;
 
@@ -558,9 +563,47 @@ async function planGenericCapture(item) {
   return { send: true, headers: headers };
 }
 
+// 向 App 只读端点确认「这个 URL 之前是否已经下载完成」。
+//
+// 双保险的第二道（第一道在 App 的 create_download：本地已有同大小文件就跳过）：
+// 浏览器恢复上次会话 / 用户重复点同一个下载时，扩展也会被 onCreated 触发，
+// 这里先问一句，App 明确说下过就取消浏览器下载、不再下发。
+// **fail-open 铁律**：任何异常（超时/App 没起/非 200/JSON 不合法/返回体不是 skip:true）
+// 都返回 false，让接管流程照原样继续——去重失败最多多下一次，绝不能把正常下载挡掉。
+async function isAlreadyDownloaded(url) {
+  if (!url) return false;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ALREADY_DOWNLOADED_TIMEOUT_MS);
+    const response = await fetch(
+      APP_BASE + '/downloaded?url=' + encodeURIComponent(url),
+      { method: 'GET', signal: controller.signal, cache: 'no-store' }
+    );
+    clearTimeout(timer);
+    if (!response.ok) return false;
+    const j = await response.json();
+    // 只认严格的 skip === true（字符串 'true'、1、缺字段都当作没下过）
+    return !!(j && j.skip === true);
+  } catch (e) {
+    console.log('[乐乐] 已下载查询失败，按未下载处理（fail-open）：', e);
+    return false;
+  }
+}
+
 // 通用分支善后：仅 App 确认接收（res.ok）才取消浏览器默认下载并通知；
 // App 离线 / 接管失败 / 放弃接管时保持浏览器原生下载不取消（兜底逻辑与旧版一致）。
 async function handleGenericCapture(item, filename) {
+  // 去重前置：App 说「这个 URL 已经下完，且文件还在、大小还对得上」→ 取消并擦除
+  // 浏览器这次重新发起的下载，也不向 App 下发新任务（否则又会多一份 _001 副本）。
+  // 查询失败/超时 → isAlreadyDownloaded 返回 false，完全退回原有接管流程。
+  if (await isAlreadyDownloaded(item.url)) {
+    try {
+      chrome.downloads.cancel(item.id);
+      chrome.downloads.erase({ id: item.id });
+    } catch (_) { /* Firefox 部分版本 cancel 行为差异，忽略 */ }
+    notify('该文件已下载过，已跳过：' + filename);
+    return { ok: true, deduped: true };
+  }
   const plan = await planGenericCapture(item);
   if (!plan.send) {
     return { ok: false, abandoned: true };

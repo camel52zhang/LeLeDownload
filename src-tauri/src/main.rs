@@ -382,6 +382,95 @@ fn req_header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// 「这个 URL 是不是已经下过」只读查询（GET /downloaded?url=...）
+//
+// 背景（2026-12-08）：浏览器恢复上次会话时会重新发起一批早已下过的下载，扩展
+// downloads.onCreated 逐一接管，App 就按同一文件名再下一份（_001/_002 副本）。
+// App 侧的本地同大小判定只能拦住「同一目录同一文件名」，扩展侧再加一道双保险：
+// 下发前先问 App「这个 URL 在 DB 里是否已完成、且文件还在、大小还对得上」。
+// 判定必须**保守**——只要有一项对不上就返回 skip:false，宁可多下一次也不误挡。
+// ---------------------------------------------------------------------------
+
+/// 从 `a=1&url=...&b=2` 形态的 query 串里取指定参数（百分号解码，`+` 视为空格）。
+/// 找不到或值为空 → None。纯函数，便于单测。
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let mut it = pair.splitn(2, '=');
+        let k = it.next().unwrap_or("");
+        if k != name {
+            continue;
+        }
+        let v = it.next().unwrap_or("");
+        let decoded = percent_decode_query(v);
+        if decoded.is_empty() {
+            return None;
+        }
+        return Some(decoded);
+    }
+    None
+}
+
+/// 最小百分号解码（仅用于 query 参数；非法 `%XX` 原样保留，不 panic）。
+fn percent_decode_query(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => {
+                        out.push((h * 16 + l) as u8);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 「该 URL 是否已经下载过」的最终判定（纯函数，便于单测）。
+/// 三个条件同时成立才返回 true：
+/// 1) DB 里有该 URL 的记录且状态是 completed；
+/// 2) 记录的 total_size > 0（大小未知时无法确认文件完整，保守放行）；
+/// 3) 磁盘上记录的 save_path 仍存在，且长度与 total_size **完全相等**。
+/// 用户删文件/移动文件/手动改了文件 → 全都返回 false，继续正常下载。
+fn downloaded_skip_decision(
+    rec: Option<&db::DownloadRecord>,
+    file_len: Option<u64>,
+) -> bool {
+    let rec = match rec {
+        Some(r) => r,
+        None => return false,
+    };
+    if rec.status != "completed" {
+        return false;
+    }
+    if rec.total_size <= 0 {
+        return false;
+    }
+    match file_len {
+        Some(n) => n as i64 == rec.total_size,
+        None => false,
+    }
+}
+
 /// 下载 url 安全校验：仅允许 http/https，拒绝私网/回环/链路本地/未指定 IP 与云元数据主机，
 /// 防止恶意网页通过本地桥接发起 SSRF（探测/触发内网请求）。
 fn is_url_safe(raw: &str) -> Result<(), String> {
@@ -610,6 +699,42 @@ fn run_http(dm: Arc<DownloadManager>, app: tauri::AppHandle) -> Result<(), Box<d
                         return;
                     }
 
+                    // 只读去重查询（GET /downloaded?url=<urlencoded>）：扩展在真正 POST /download
+                    // 之前先问「这个 URL 是否已经下完」。
+                    // **位置必须在 /download 分支之前**：下面用的是 `r.contains("/download")`，
+                    // "/downloaded" 是它的前缀匹配子串，顺序反了整个请求会被当成 POST /download
+                    // 解析（body 为空 → 400 bad），扩展侧只能靠 fail-open 兜底、去重永远不生效。
+                    if r.contains("/downloaded") {
+                        let target = first_line.split_whitespace().nth(1).unwrap_or("");
+                        let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+                        let url = query_param(query, "url");
+                        let skip = match url {
+                            Some(u) => {
+                                let db = app.state::<Arc<RwLock<db::Database>>>().inner().clone();
+                                let rec = {
+                                    let guard = db.read().await;
+                                    guard.find_completed_by_url(&u).ok().flatten()
+                                };
+                                let file_len = rec
+                                    .as_ref()
+                                    .and_then(|r| std::fs::metadata(&r.save_path).ok())
+                                    .map(|m| m.len());
+                                let skip = downloaded_skip_decision(rec.as_ref(), file_len);
+                                log_http(&format!("[downloaded] skip={} url={}", skip, u));
+                                skip
+                            }
+                            // 没带 url 参数：无法判定，保守放行
+                            None => false,
+                        };
+                        write_json(
+                            &mut s,
+                            "200 OK",
+                            &format!("{{\"skip\":{}}}", skip),
+                            origin,
+                        );
+                        return;
+                    }
+
                     // 网盘解析：扩展轮询待办队列（仅扩展 origin 可访问）
                     if r.contains("/api/netdisk/resolve/pending") {
                         let pending = app.state::<NetdiskPending>();
@@ -738,7 +863,11 @@ fn run_http(dm: Arc<DownloadManager>, app: tauri::AppHandle) -> Result<(), Box<d
                                 match dm.create_download(url.clone(), dir, headers, filename).await {
                                     Ok(t) => {
                                         log_http(&format!("[ok] id={} url={}", t.id, url));
-                                        let _ = dm.start_download(t.id.clone()).await;
+                                        // 本地已有同大小文件时 create_download 直接返回 completed，
+                                        // 不必再启动（否则白跑一次 HEAD 探测 + 假「下载完成」通知）。
+                                        if t.status != DownloadStatus::Completed {
+                                            let _ = dm.start_download(t.id.clone()).await;
+                                        }
                                         write_json(
                                             &mut s,
                                             "200 OK",
@@ -1133,5 +1262,86 @@ mod netdisk_tests {
     fn result_apply_bad_json_returns_none() {
         let p = make_pending();
         assert!(netdisk_result_apply(&p, "not json").is_none());
+    }
+
+    // ===== GET /downloaded?url=... 去重查询（BugFix 26.12.08）=====
+
+    fn rec(url: &str, total: i64, save_path: &str) -> db::DownloadRecord {
+        db::DownloadRecord {
+            id: "r1".to_string(),
+            url: url.to_string(),
+            filename: "f.pdf".to_string(),
+            total_size: total,
+            downloaded_size: total,
+            speed: 0.0,
+            status: "completed".to_string(),
+            progress: 100.0,
+            thread_count: 8,
+            created_at: "2026-12-08T00:00:00+00:00".to_string(),
+            completed_at: Some("2026-12-08T00:00:00+00:00".to_string()),
+            error: None,
+            save_path: save_path.to_string(),
+        }
+    }
+
+    #[test]
+    fn query_param_extracts_and_decodes_url() {
+        let q = "url=https%3A%2F%2Fexample.com%2Fa%20b.pdf%3Fx%3D1&v=2";
+        assert_eq!(
+            query_param(q, "url").as_deref(),
+            Some("https://example.com/a b.pdf?x=1")
+        );
+        // '+' 是 query 里的空格编码
+        assert_eq!(query_param("url=a+b.zip", "url").as_deref(), Some("a b.zip"));
+        // 参数顺序无关
+        assert_eq!(query_param("v=2&url=x", "url").as_deref(), Some("x"));
+        // 缺参数 / 空值 / 空 query → None（调用方据此返回 skip:false）
+        assert_eq!(query_param("v=2", "url"), None);
+        assert_eq!(query_param("url=", "url"), None);
+        assert_eq!(query_param("", "url"), None);
+        // 非法 %XX 原样保留，不 panic
+        assert_eq!(query_param("url=100%zz", "url").as_deref(), Some("100%zz"));
+        // 参数名必须完全相等（url2 不算 url）
+        assert_eq!(query_param("url2=x", "url"), None);
+    }
+
+    #[test]
+    fn downloaded_skip_is_conservative() {
+        let url = "https://example.com/F26103W142_REJECTED.pdf";
+        let r = rec(url, 9_032_629, "D:/downloads/F26103W142_REJECTED.pdf");
+
+        // 唯一返回 true 的组合：completed + total>0 + 文件仍在且大小完全一致
+        assert!(downloaded_skip_decision(Some(&r), Some(9_032_629)));
+
+        // 文件已删（metadata 失败 → None）→ 不拦，继续下载
+        assert!(!downloaded_skip_decision(Some(&r), None));
+        // 大小不一致（用户改了文件 / 远端换了资源）→ 不拦
+        assert!(!downloaded_skip_decision(Some(&r), Some(9_032_630)));
+        assert!(!downloaded_skip_decision(Some(&r), Some(0)));
+        // 库里没有记录 → 不拦
+        assert!(!downloaded_skip_decision(None, Some(9_032_629)));
+        // total_size 未知（0）→ 无法确认完整，保守放行
+        let zero = rec(url, 0, "D:/downloads/x.pdf");
+        assert!(!downloaded_skip_decision(Some(&zero), Some(0)));
+        // 非 completed 状态一律不拦（failed 往往正是用户想重下的场景）
+        let mut failed = rec(url, 9_032_629, "D:/downloads/x.pdf");
+        failed.status = "failed".to_string();
+        assert!(!downloaded_skip_decision(Some(&failed), Some(9_032_629)));
+    }
+
+    #[test]
+    fn downloaded_route_is_matched_before_download_route() {
+        // 承重顺序约束：桥接用 `r.contains("/download")` 派发，"downloaded" 是它的子串，
+        // /downloaded 分支必须写在 /download 之前，否则 GET /downloaded 会被当成
+        // POST /download 解析 body（空）→ 400，去重永远不生效。
+        let src = include_str!("main.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        let downloaded_pos = prod
+            .find("if r.contains(\"/downloaded\")")
+            .expect("应有 /downloaded 分支");
+        let download_pos = prod
+            .find("if r.contains(\"/download\")")
+            .expect("应有 /download 分支");
+        assert!(downloaded_pos < download_pos, "/downloaded 必须排在 /download 之前");
     }
 }

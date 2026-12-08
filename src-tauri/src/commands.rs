@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use tauri::{Manager, State};
 use tokio::sync::RwLock;
 
-use crate::download::{DownloadManager, DownloadTask};
+use crate::download::{DownloadManager, DownloadStatus, DownloadTask};
 use crate::db::Database;
 use crate::{NetdiskFilenames, NetdiskPending, PendingResolve};
 
@@ -92,7 +92,11 @@ pub async fn create_download(
         .create_download(url, save_directory, headers, resolved_name)
         .await?;
     let _ = db.write().await.insert_task(&task);
-    download_manager.start_download(task.id.clone()).await?;
+    // 跳过分支（本地已有同大小文件）返回的就是 completed 终态：既不需要再启动下载，
+    // 也不该再发一次 HEAD 探测 / 触发一次假的「下载完成」通知。
+    if task.status != DownloadStatus::Completed {
+        download_manager.start_download(task.id.clone()).await?;
+    }
     Ok(task)
 }
 

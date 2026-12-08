@@ -785,6 +785,66 @@ impl DownloadManager {
         };
 
         let id = Uuid::new_v4().to_string();
+
+        // ===== 跳过判定：「目标位置已有同大小文件」就不再下载 =====
+        //
+        // 现场（2026-12-08）：用户升级后浏览器恢复上次会话、重新发起一批 11 月已下过的
+        // 下载，扩展逐一接管后 App 按同一文件名新建任务——而 `resolve_unique_path` 见
+        // 目标已存在就顺延成 `_001`/`_002`，于是磁盘上出现两份同大小副本。
+        //
+        // 判定顺序（零额外开销是硬要求）：**先**看本地 `save_dir/filename` 是否存在且非空，
+        // 不存在就直接走原逻辑、**不发任何探测请求**；只有本地确实有文件才发一次
+        // `Range: bytes=0-0` 探远端真长（CloudFront 的 416 也能从 Content-Range 救回）。
+        // 例外：一次性签名 URL（`*.googleusercontent.com/export/`）**一律不探测**——
+        // 那个 GET 会把一次性 token 消费掉，随后正式下载只会拿到 400（见
+        // should_probe_remote_for_skip 与 download_file 里的 one_shot 守卫）。
+        //
+        // 注意用「未顺延的原始目标路径」判定，而不是 `resolve_unique_path` 的产物：
+        // 后者在文件已存在时必然指向一个不存在的 `_001`，判定永远不会命中——正是本 bug。
+        //
+        // 只在 create 阶段生效：`start_download` / `resume_download`（「重试」）不经过本函数，
+        // 用户手动重试永远走真实下载路径，不会被这里拦住。
+        let intended_path = PathBuf::from(&save_dir).join(&filename);
+        let existing_len = fs::metadata(&intended_path)
+            .ok()
+            .map(|m| m.len())
+            .filter(|n| *n > 0);
+        if should_probe_remote_for_skip(existing_len, &url) {
+            let remote_total = Self::probe_total_len(&self.client, &url, &headers).await;
+            if should_skip_existing(existing_len, remote_total) {
+                // 两者都已知且相等（should_skip_existing 的语义），这里取本地长度即可。
+                let size = existing_len.unwrap_or(0);
+                let task = build_skipped_existing_task(
+                    id.clone(),
+                    url.clone(),
+                    filename.clone(),
+                    size,
+                    thread_count,
+                    intended_path.to_string_lossy().to_string(),
+                    headers.clone(),
+                    source,
+                );
+                tracing::info!(
+                    "[create_download] 本地已存在同大小文件（{} B），跳过下载: {}",
+                    size,
+                    task.save_path
+                );
+                self.tasks.write().await.insert(id.clone(), task.clone());
+                self.cancel_flags
+                    .write()
+                    .await
+                    .insert(id.clone(), Arc::new(AtomicBool::new(false)));
+                // 落库：跳过也是一种终态（completed），重启后不会变回「待下载」。
+                if let Some(db) = self.db.as_ref() {
+                    if let Err(e) = db.read().await.insert_task(&task) {
+                        tracing::warn!("[create_download] 跳过任务落库失败 id={}: {}", task.id, e);
+                    }
+                }
+                let _ = self.app_handle.emit("download-created", &task);
+                return Ok(task);
+            }
+        }
+
         let task = DownloadTask {
             id: id.clone(),
             url: url.clone(),
@@ -809,6 +869,18 @@ impl DownloadManager {
 
         self.tasks.write().await.insert(id.clone(), task.clone());
         self.cancel_flags.write().await.insert(id.clone(), Arc::new(AtomicBool::new(false)));
+
+        // ===== 统一落库（manager 层收口）=====
+        // 前端 invoke 路径（commands::create_download）与 HTTP 桥接路径（main.rs `/download`
+        // 分支）都从这里创建任务；此前只有前者调 insert_task，桥接下发的任务从不落库，
+        // App 重启后列表里就消失了（用户实测「扩展下载完重启就没了」）。
+        // `INSERT OR REPLACE` 幂等，commands 里原有的 insert_task 保留不删（零风险双保险）。
+        // 跳过分支已在上面单独落库，此处只覆盖新建任务。
+        if let Some(db) = self.db.as_ref() {
+            if let Err(e) = db.read().await.insert_task(&task) {
+                tracing::warn!("[create_download] 任务落库失败 id={}: {}", task.id, e);
+            }
+        }
 
         // 主动推送"任务已创建"事件：前端（含浏览器扩展下发的任务）据此立即刷新列表，
         // 否则只能等 download-progress/completed 事件——而它们只更新已有任务、无法新增，
@@ -2033,6 +2105,75 @@ async fn mark_failed_and_persist(
     }
 }
 
+/// 「本地已有同大小文件 → 跳过下载」时写给用户的说明。
+///
+/// 措辞以**真实可用的操作**为准，不要指路到不存在的按钮：跳过任务是 `completed` 终态，
+/// 而 UI 里「重试」按钮只在 `failed` 状态出现（DownloadItem），completed 只有
+/// 「打开目录 / 复制链接 / 删除」。所以只能引导用户「删除此任务后再添加」。
+/// 可行是因为 `commands::remove_download` → `DownloadManager::remove_download` →
+/// `cleanup_task_files`，删任务会连带删掉磁盘上的目标文件（已核实）。
+pub const SKIP_EXISTING_MESSAGE: &str =
+    "本地已存在同大小文件，已跳过下载（如需重新下载，请删除此任务后再添加）";
+
+/// 「是否值得为『本地已有文件』发一次跳过探测」。
+///
+/// 两个条件同时成立才探测：① 本地已有非空文件；② 该 URL **不是**一次性签名 URL。
+/// ② 是承重条件：`probe_total_len` 发的是 `GET Range: bytes=0-0`，对
+/// `is_one_shot_signed_url`（`*.googleusercontent.com/export/...` 这类）会**消费掉**
+/// 一次性 token，随后 `download_file` 的正式 GET 只会拿到 400——跳过探测等于把
+/// 用户本来能下成功的文件弄坏（实测日志 `Download failed: HTTP 400 Bad Request`）。
+/// `download_file` 自己也有 one_shot 守卫（跳过 HEAD 直接 GET），这里是同一约束的第二处。
+fn should_probe_remote_for_skip(local_len: Option<u64>, url: &str) -> bool {
+    local_len.is_some() && !is_one_shot_signed_url(url)
+}
+
+/// 「是否跳过下载」的纯判定（便于单测）：
+/// 仅当**本地长度与远端总长都存在、都 > 0 且完全相等**时返回 true。
+/// 任一为 None（远端探测失败/本地文件不存在）或大小不等 → false，
+/// 交由正常下载路径处理（宁可多下一次，也不误判成「已下完」把用户文件吞掉）。
+fn should_skip_existing(local_len: Option<u64>, remote_total: Option<u64>) -> bool {
+    match (local_len, remote_total) {
+        (Some(local), Some(remote)) => local > 0 && remote > 0 && local == remote,
+        _ => false,
+    }
+}
+
+/// 构造「本地已有同大小文件 → 跳过」的完成态任务。
+/// 抽成纯函数（不发请求、不碰 manager 状态），便于单测钉死四要素：
+/// status=Completed、total_size=downloaded_size=本地长度、progress=100、
+/// save_path=原始目标路径（**不是** resolve_unique_path 顺延出的 `_001`）。
+#[allow(clippy::too_many_arguments)]
+fn build_skipped_existing_task(
+    id: String,
+    url: String,
+    filename: String,
+    size: u64,
+    thread_count: usize,
+    save_path: String,
+    headers: Option<HashMap<String, String>>,
+    source: Option<String>,
+) -> DownloadTask {
+    DownloadTask {
+        id,
+        url,
+        filename,
+        total_size: size,
+        downloaded_size: size,
+        speed: 0.0,
+        status: DownloadStatus::Completed,
+        progress: 100.0,
+        thread_count,
+        retry_count: 0,
+        max_retries: 3,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        completed_at: Some(chrono::Utc::now().to_rfc3339()),
+        error: Some(SKIP_EXISTING_MESSAGE.to_string()),
+        save_path,
+        headers,
+        source,
+    }
+}
+
 /// 目标文件是否**已经完整**：长度精确等于远端总长。
 /// `total_size == 0`（长度未知）时永远返回 false——不猜，交给真实下载路径判断。
 /// 用途：旧版本没把 completed 写库，重启后记录变 failed，用户点「重试」时，
@@ -2843,6 +2984,128 @@ mod tests {
             // 反向：远端变短（资源被替换）→ 不相等 → 走「从头下载」分支
             let shorter = total_from_content_range("bytes 0-0/582327").unwrap();
             assert_ne!(shorter, local);
+        }
+
+        // ===== 本地已有同大小文件 → 跳过下载（BugFix 26.12.08）=====
+        // 现场：浏览器恢复上次会话后重新发起一批 11 月已下过的下载，App 按同名新建任务，
+        // resolve_unique_path 顺延成 _001/_002 → 磁盘出现两份同大小副本。
+
+        #[test]
+        fn test_should_skip_existing_matrix() {
+            // ① 本地与远端同大小 → 跳过
+            assert!(should_skip_existing(Some(9_032_629), Some(9_032_629)));
+            // ② 大小不同 → 不跳过（远端更新了资源 / 本地是半截文件，都得重下）
+            assert!(!should_skip_existing(Some(582_327), Some(987_211)));
+            assert!(!should_skip_existing(Some(987_212), Some(987_211)));
+            // ③ 本地不存在 → 不跳过（这条是「零额外开销」的判据：None 时根本不该发探测）
+            assert!(!should_skip_existing(None, Some(987_211)));
+            // 远端探测失败（None）→ 不跳过，交给真实下载路径
+            assert!(!should_skip_existing(Some(987_211), None));
+            // 双方都拿不到 → 不跳过
+            assert!(!should_skip_existing(None, None));
+            // 0 字节不算「已有文件」（空文件/占位文件不能被当成下载完成）
+            assert!(!should_skip_existing(Some(0), Some(0)));
+            assert!(!should_skip_existing(Some(0), Some(987_211)));
+            assert!(!should_skip_existing(Some(987_211), Some(0)));
+        }
+
+        #[test]
+        fn test_skipped_existing_task_is_completed_and_points_to_original_path() {
+            // ① 的强断言：跳过时任务必须是 completed 终态（不是 pending，否则重启会被当待下载），
+            // 且 save_path 必须是**原始目标路径**——若指向 resolve_unique_path 顺延出的 _001，
+            // 就等于把「跳过的文件在哪」记错，用户点开目录找不到。
+            let task = build_skipped_existing_task(
+                "t-skip".to_string(),
+                "https://example.com/F26103W142_REJECTED.pdf".to_string(),
+                "F26103W142_REJECTED.pdf".to_string(),
+                9_032_629,
+                8,
+                "D:/downloads/F26103W142_REJECTED.pdf".to_string(),
+                None,
+                Some("direct".to_string()),
+            );
+            assert_eq!(task.status, DownloadStatus::Completed);
+            assert_eq!(task.total_size, 9_032_629);
+            assert_eq!(task.downloaded_size, 9_032_629);
+            assert_eq!(task.progress, 100.0);
+            assert!(task.completed_at.is_some(), "完成态必须带 completed_at");
+            assert_eq!(task.save_path, "D:/downloads/F26103W142_REJECTED.pdf");
+            let msg = task.error.as_deref().unwrap_or("");
+            assert!(msg.contains("已跳过"), "必须告知用户为什么没下载: {msg}");
+            // 文案必须指向真实存在的操作：跳过任务是 completed，UI 里没有「重试」按钮，
+            // 只有「删除」。指路到不存在的按钮等于让用户卡死。
+            assert!(msg.contains("删除此任务"), "应引导删除此任务后再添加: {msg}");
+            assert!(!msg.contains("重试"), "completed 任务没有「重试」按钮，不得这样指路: {msg}");
+            assert_eq!(msg, SKIP_EXISTING_MESSAGE, "文案应来自同一常量，避免两处漂移");
+        }
+
+        #[test]
+        fn test_one_shot_signed_url_never_probes_for_skip() {
+            // 修 2 的承重属性：一次性签名 URL 绝不发跳过探测（GET Range:0-0 会消费 token，
+            // 随后正式下载直接 400）。本地有文件也不探测 → 不跳过 → 走正常下载。
+            let one_shot = "https://doc-0c-0k-docs.googleusercontent.com/export/abc123?token=t&dat=1";
+            assert!(
+                !should_probe_remote_for_skip(Some(1024), one_shot),
+                "一次性签名 URL 不得探测（会把 token 烧掉）"
+            );
+            // 本地无文件时本来就不探测（零额外开销），one_shot 与否都一样
+            assert!(!should_probe_remote_for_skip(None, one_shot));
+            // 普通 URL + 本地有文件 → 探测（跳过判定的正常路径不能被这次修复关掉）
+            assert!(should_probe_remote_for_skip(Some(1024), "https://example.com/a.pdf"));
+            assert!(should_probe_remote_for_skip(
+                Some(9_032_629),
+                "https://example.com/F26103W142_REJECTED.pdf"
+            ));
+            // 普通 URL + 本地无文件 → 不探测
+            assert!(!should_probe_remote_for_skip(None, "https://example.com/a.pdf"));
+        }
+
+        #[test]
+        fn test_normal_url_same_size_still_skips_after_one_shot_guard() {
+            // 反例保护：one_shot 守卫只应拦「一次性签名 URL」，普通 URL 的同大小跳过
+            // 必须照旧生效，否则重复下载问题会重新出现。
+            let url = "https://example.com/Far East Summer 2027_001.pdf";
+            let local = Some(16_081_476u64);
+            assert!(should_probe_remote_for_skip(local, url), "普通 URL 应探测");
+            // 探测成功且大小相等 → 跳过
+            assert!(should_skip_existing(local, Some(16_081_476)));
+            // 探测失败/大小不等 → 不跳过，走正常下载
+            assert!(!should_skip_existing(local, None));
+            assert!(!should_skip_existing(local, Some(16_081_477)));
+        }
+
+        #[test]
+        fn test_skip_decision_only_on_create_path_not_retry() {
+            // ④ 手动「重试」必须能强制重下：跳过判定只允许出现在 create_download 里，
+            // start_download / resume_download（重试走这条）绝不能经过它，
+            // 否则用户点重试也下不了——那比重复下载更严重。
+            let src = include_str!("download.rs");
+            let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+            let call = "should_skip_existing(existing_len";
+            assert_eq!(
+                prod.matches(call).count(),
+                1,
+                "跳过判定只允许有一处调用（create_download 内）"
+            );
+            let create_pos = prod.find("pub async fn create_download").expect("应有 create_download");
+            let call_pos = prod.find(call).expect("应有跳过判定调用");
+            let resume_pos = prod.find("pub async fn resume_download").expect("应有 resume_download");
+            assert!(call_pos > create_pos, "跳过判定必须在 create_download 体内");
+            assert!(call_pos < resume_pos, "跳过判定不得出现在 resume_download 之后/之内");
+
+            // 两个创建入口都必须在「跳过（已是 completed）」时不再调 start_download，
+            // 否则白跑一次 HEAD 探测、还会弹一条假的「下载完成」通知。
+            let cmds = include_str!("commands.rs");
+            let prod_cmds = &cmds[..cmds.find("#[cfg(test)]").unwrap_or(cmds.len())];
+            assert!(
+                prod_cmds.contains("if task.status != DownloadStatus::Completed {"),
+                "commands::create_download 应对 completed 任务跳过 start_download"
+            );
+            let main_src = include_str!("main.rs");
+            assert!(
+                main_src.contains("if t.status != DownloadStatus::Completed {"),
+                "桥接 /download 分支应对 completed 任务跳过 start_download"
+            );
         }
 
         // 以下 6 条分类用例统一走 `finalize_download_error`：

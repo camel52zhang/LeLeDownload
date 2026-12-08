@@ -7,6 +7,13 @@ import type { DownloadTask, BtTask, BtFileList } from './types'
 import { formatBytes, formatSpeed } from './lib/format'
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification'
 import { checkForUpdate, downloadAndInstallUpdate, getUpdate } from './lib/updater'
+import { parentDirOf } from './lib/path'
+
+// 本次会话中已自动打开过的目录：批量下载时避免每完成一个就弹一个 Explorer 窗口
+// （2026-12-08 用户实测：7 个文件弹了 7 个窗口，日志连续 7 次 Explorer launched）。
+// 放在模块级而不是 useEffect 内——effect 重注册/组件重挂载时不能被清空。
+// 手动「打开文件夹」按钮（DownloadItem）不走这里，用户主动点击仍然每次都打开。
+const autoOpenedDirs = new Set<string>()
 
 function App() {
   const [tasks, setTasks] = useState<DownloadTask[]>([])
@@ -47,7 +54,32 @@ function App() {
       setTasks(prev => prev.map(task => task.id === id ? { ...task, status: 'completed', progress: 100, completed_at: task.completed_at || new Date().toISOString() } : task))
       if (!completedTask) return
       const settings = JSON.parse(localStorage.getItem('settings') || '{}')
-      if (settings.autoOpenFolder) { try { const task = await invoke<DownloadTask>('get_download', { id }); if (task?.save_path) await invoke('open_folder', { filePath: task.save_path }) } catch (e) { console.error('自动打开文件夹失败:', e) } }
+      if (settings.autoOpenFolder) {
+        // 按**父目录**去重：同一目录在一批任务里只自动打开一次。
+        // 键必须是父目录而不是 save_path 全路径，否则同目录下不同文件仍会各弹一次。
+        try {
+          const task = await invoke<DownloadTask>('get_download', { id })
+          if (task?.save_path) {
+            // 去重键做大小写与分隔符归一：Windows 路径大小写不敏感、\ 与 / 等价，
+            // 而 localStorage 与 settings.json 两处存储一旦失去同步（大小写/分隔符不同），
+            // 不归一会让同一物理目录产出两个键，窗口又会堆叠。
+            // 只在键上归一，parentDirOf 本身语义与它的 7 条单测保持不变。
+            const rawDir = parentDirOf(task.save_path)
+            const dir = rawDir ? rawDir.toLowerCase().replace(/\\/g, '/') : ''
+            // dir 为空（纯文件名任务，实际不可达）时不参与去重，避免所有这类任务共用一个空键
+            if (dir && !autoOpenedDirs.has(dir)) {
+              autoOpenedDirs.add(dir)
+              try {
+                await invoke('open_folder', { filePath: task.save_path })
+              } catch (e) {
+                // 打开失败不要把目录永久标记为「已打开」，否则用户手动重试也弹不出来
+                autoOpenedDirs.delete(dir)
+                throw e
+              }
+            }
+          }
+        } catch (e) { console.error('自动打开文件夹失败:', e) }
+      }
       if (settings.notifications) { try { let hasPermission = await isPermissionGranted(); if (!hasPermission) { const permission = await requestPermission(); hasPermission = permission === 'granted' }; if (hasPermission) sendNotification({ title: '下载完成', body: completedTask.filename }) } catch (e) { console.error('发送通知失败:', e) } }
     })
     const unlistenFailed = listen<[string, string]>('download-failed', (event) => { const [id, error] = event.payload; setTasks(prev => prev.map(task => task.id === id ? { ...task, status: 'failed', error } : task)) })
