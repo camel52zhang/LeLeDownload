@@ -1,6 +1,6 @@
 [package]
 name = "lele_download"
-version = "26.12.205"
+version = "26.12.801"
 description = "LeLe Download Manager"
 authors = ["DownloadMaster"]
 edition = "2021"
@@ -28,6 +28,9 @@ url = "2.5"
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
 tauri-plugin-updater = "2.10.1"
 tauri-plugin-process = "2.3.1"
+# 精确锁定 2.5.1：2.7.x 会把 tauri 依赖抬到 2.12+，牵连整条 Tauri 栈升级
+tauri-plugin-autostart = "=2.5.1"
+tauri-plugin-single-instance = "=2.3.6"
 # BitTorrent / 磁力下载（纯 Rust 嵌入式 BT 客户端）
 librqbit = "9"
 

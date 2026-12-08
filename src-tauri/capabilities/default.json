@@ -12,6 +12,9 @@
     "notification:allow-request-permission",
     "notification:allow-notify",
     "updater:default",
-    "process:default"
+    "process:default",
+    "autostart:allow-enable",
+    "autostart:allow-disable",
+    "autostart:allow-is-enabled"
   ]
 }

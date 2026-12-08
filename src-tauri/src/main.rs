@@ -14,6 +14,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager, WindowEvent,
 };
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
@@ -42,6 +43,34 @@ pub struct NetdiskFilenames(pub Arc<Mutex<HashMap<String, String>>>);
 #[cfg(windows)]
 extern "system" { fn FreeConsole() -> i32; }
 
+/// 启动失败时弹原生错误框：进程已经 FreeConsole，日志埋在 %LOCALAPPDATA%，
+/// 静默退出会让用户完全无法定位原因。
+#[cfg(windows)]
+fn show_startup_error(msg: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    // 注意：不要加 #[link(name = "user32")]，项目里 FreeConsole 同样没加也能链接
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+    let to_wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let body = to_wide(&format!(
+        "启动失败，程序即将退出。\n\n{}\n\n详细日志：%LOCALAPPDATA%\\lele_download\\logs",
+        msg
+    ));
+    let caption = to_wide("LeLe Download 启动失败");
+    unsafe {
+        // 0x00000010 = MB_ICONERROR
+        MessageBoxW(core::ptr::null_mut(), body.as_ptr(), caption.as_ptr(), 0x00000010);
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     unsafe { FreeConsole(); }
@@ -58,115 +87,44 @@ fn main() {
     std::panic::set_hook(Box::new(|p| { tracing::error!("Panic: {:?}", p); }));
 
     tauri::Builder::default()
+        // 单实例必须最先注册（插件官方要求）：自启常驻托盘后用户再点桌面图标，
+        // 只唤起已有实例的主窗口，避免双进程 + 双托盘图标 + 45678 端口被第二个实例抢占失败。
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        // 开机自动启动（设置 → 常规 的「开机自动启动」开关；Windows 下写 HKCU 注册表 Run 项）
+        // 第二参数是自启时附加的命令行：靠它让程序识别「本次是开机自启」，从而静默到托盘不弹窗
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
 
         .setup(|app| {
-            let handle = app.handle().clone();
-            let db = db::Database::new()?;
-
-            // 载入历史任务；把中断中的 downloading/pending 标记为失败并同步修正 DB，
-            // 避免重启后 UI 显示假的进行中进度。
-            // **铁律：启动时绝不自动开始任何历史任务。** 非终态一律降级为 failed，
-            // 用户必须手动点「重试」——否则重装/重启后会把整份历史「依次重下」一遍
-            // （2026-12-02 用户实测反馈）。
-            let mut normalized = 0usize;
-            let restored: Vec<DownloadTask> = db
-                .load_tasks()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|mut task| {
-                    if download::normalize_restored_status(&mut task) {
-                        let _ = db.update_task(&task);
-                        normalized += 1;
-                    }
-                    task
-                })
-                .collect();
-            tracing::info!(
-                "恢复历史任务 {} 条（其中 {} 条未完成→标记为 failed，不会自动重新下载）",
-                restored.len(),
-                normalized
-            );
-
-            let db_arc = Arc::new(RwLock::new(db));
-            app.manage(db_arc.clone());
-            let dm = Arc::new(DownloadManager::new(handle.clone(), db_arc.clone())?);
-            app.manage(dm.clone());
-
-            // 网盘解析待办队列（App 内存态，不落盘）
-            let netdisk_pending: NetdiskPending = Arc::new(Mutex::new(HashMap::new()));
-            app.manage(netdisk_pending.clone());
-            // 网盘解析：直链URL -> 真实文件名 兜底暂存表
-            app.manage(NetdiskFilenames(Arc::new(Mutex::new(HashMap::new()))));
-
-            // 创建系统托盘：关闭窗口时最小化到托盘，而非退出程序。
-            // 右键托盘菜单可「显示主窗口 / 退出」，左键点击在显示/隐藏间切换。
-            {
-                let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-                let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
-                let _tray = TrayIconBuilder::with_id("lele-tray")
-                    .icon(app.default_window_icon().cloned().expect("缺少窗口图标"))
-                    .tooltip("LeLe Download")
-                    .menu(&menu)
-                    .show_menu_on_left_click(false)
-                    .on_menu_event(|app, event| match event.id().as_ref() {
-                        "show" => {
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.unminimize();
-                                let _ = w.show();
-                                let _ = w.set_focus();
-                            }
-                        }
-                        "quit" => {
-                            app.exit(0);
-                        }
-                        _ => {}
-                    })
-                    .on_tray_icon_event(|tray, event| {
-                        if let TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        } = event
-                        {
-                            let app = tray.app_handle();
-                            if let Some(w) = app.get_webview_window("main") {
-                                let visible = w.is_visible().unwrap_or(false);
-                                if visible {
-                                    let _ = w.hide();
-                                } else {
-                                    let _ = w.unminimize();
-                                    let _ = w.show();
-                                    let _ = w.set_focus();
-                                }
-                            }
-                        }
-                    })
-                    .build(app)?;
+            let is_autostart_launch = std::env::args().any(|a| a == "--autostart");
+            let result = setup_app(app);
+            // 铁律：设了 visible:false 之后，任何一条失败路径都会让程序“人间蒸发”
+            // （用户看不到窗口、也没托盘，以为没启动）。所以只要「不是自启启动」或「初始化失败」，
+            // 都必须显式 show 主窗口。
+            if result.is_err() || !is_autostart_launch {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
             }
-
-            // 把历史任务写回内存管理器，使重启后列表不丢失
-            let dm_clone = dm.clone();
-            tauri::async_runtime::spawn(async move {
-                for task in restored {
-                    dm_clone.restore_task(task).await;
-                }
-            });
-
-            // 注意：必须在 spawn 之前取出 AppHandle 并 clone。
-            // 若在闭包内部调用 app.handle()，闭包会捕获 &mut tauri::App（非 Send），
-            // std::thread::spawn 会因 Send 约束编译失败。
-            let app_for_http = app.handle().clone();
-            std::thread::spawn(move || {
-                if let Err(e) = run_http(dm, app_for_http) {
-                    tracing::error!("HTTP: {}", e);
-                }
-            });
-            Ok(())
+            if let Err(e) = &result {
+                tracing::error!("启动初始化失败，进程将退出: {}", e);
+                #[cfg(windows)]
+                show_startup_error(&e.to_string());
+            }
+            result
         })
         .invoke_handler(tauri::generate_handler![
             commands::create_download, commands::request_netdisk_resolve,
@@ -194,6 +152,136 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("run error");
 }
+
+// 原 setup 闭包体：整体原样抽出为普通函数，便于先执行初始化，
+// 再由 setup 闭包按「是否开机自启」决定要不要显示主窗口。
+fn setup_app(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let handle = app.handle().clone();
+    let db = db::Database::new()?;
+
+    // 载入历史任务；把中断中的 downloading/pending 标记为失败并同步修正 DB，
+    // 避免重启后 UI 显示假的进行中进度。
+    // **铁律：启动时绝不自动开始任何历史任务。** 非终态一律降级为 failed，
+    // 用户必须手动点「重试」——否则重装/重启后会把整份历史「依次重下」一遍
+    // （2026-12-02 用户实测反馈）。
+    let mut normalized = 0usize;
+    let restored: Vec<DownloadTask> = db
+        .load_tasks()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut task| {
+            if download::normalize_restored_status(&mut task) {
+                let _ = db.update_task(&task);
+                normalized += 1;
+            }
+            task
+        })
+        .collect();
+    tracing::info!(
+        "恢复历史任务 {} 条（其中 {} 条未完成→标记为 failed，不会自动重新下载）",
+        restored.len(),
+        normalized
+    );
+
+    let db_arc = Arc::new(RwLock::new(db));
+    app.manage(db_arc.clone());
+    let dm = Arc::new(DownloadManager::new(handle.clone(), db_arc.clone())?);
+    app.manage(dm.clone());
+
+    // 网盘解析待办队列（App 内存态，不落盘）
+    let netdisk_pending: NetdiskPending = Arc::new(Mutex::new(HashMap::new()));
+    app.manage(netdisk_pending.clone());
+    // 网盘解析：直链URL -> 真实文件名 兜底暂存表
+    app.manage(NetdiskFilenames(Arc::new(Mutex::new(HashMap::new()))));
+
+    // 创建系统托盘：关闭窗口时最小化到托盘，而非退出程序。
+    // 右键托盘菜单可「显示主窗口 / 退出」，左键点击在显示/隐藏间切换。
+    {
+        let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+        let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+        let _tray = TrayIconBuilder::with_id("lele-tray")
+            .icon(app
+                .default_window_icon()
+                .cloned()
+                .ok_or("缺少窗口图标")?)
+            .tooltip("LeLe Download")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_menu_event(|app, event| match event.id().as_ref() {
+                "show" => {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                }
+                "quit" => {
+                    app.exit(0);
+                }
+                _ => {}
+            })
+            .on_tray_icon_event(|tray, event| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+                {
+                    let app = tray.app_handle();
+                    if let Some(w) = app.get_webview_window("main") {
+                        let visible = w.is_visible().unwrap_or(false);
+                        if visible {
+                            let _ = w.hide();
+                        } else {
+                            let _ = w.unminimize();
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                }
+            })
+            .build(app)?;
+    }
+
+    // 迁移：v26.12.0205 及更早版本开启自启的用户，注册表存的是不带 --autostart 的旧命令行。
+    // auto-launch 的 enable() 在 Windows 上是 RegSetValueEx 覆盖写（不是追加），
+    // 所以对「已开启」的用户再调一次 enable() 就能幂等地把命令行刷新为带参数的新值。
+    {
+        let mgr = app.autolaunch();
+        match mgr.is_enabled() {
+            Ok(true) => {
+                if let Err(e) = mgr.enable() {
+                    tracing::warn!("自启命令行迁移失败（不影响运行，用户可在设置里重开）: {}", e);
+                } else {
+                    tracing::info!("已刷新开机自启命令行（含 --autostart）");
+                }
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!("读取自启状态失败: {}", e),
+        }
+    }
+
+    // 把历史任务写回内存管理器，使重启后列表不丢失
+    let dm_clone = dm.clone();
+    tauri::async_runtime::spawn(async move {
+        for task in restored {
+            dm_clone.restore_task(task).await;
+        }
+    });
+
+    // 注意：必须在 spawn 之前取出 AppHandle 并 clone。
+    // 若在闭包内部调用 app.handle()，闭包会捕获 &mut tauri::App（非 Send），
+    // std::thread::spawn 会因 Send 约束编译失败。
+    let app_for_http = app.handle().clone();
+    std::thread::spawn(move || {
+        if let Err(e) = run_http(dm, app_for_http) {
+            tracing::error!("HTTP: {}", e);
+        }
+    });
+    Ok(())
+}
+
 
 // 对桥接上报的自定义请求头做边界校验（P1-3 安全收尾）：
 // - 丢弃由引擎自行管理的头：Host / Content-Length / Range / Connection /

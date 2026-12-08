@@ -1,6 +1,7 @@
 ﻿import { useState, useEffect } from 'react'
 import { X, Download, Wifi, FolderOpen, Bell, Info } from 'lucide-react'
 import { invoke } from '@tauri-apps/api/core'
+import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart'
 
 interface SettingsPanelProps {
   isOpen: boolean
@@ -34,6 +35,16 @@ export function SettingsPanel({ isOpen, onClose, onSave }: SettingsPanelProps) {
   })
   const [activeTab, setActiveTab] = useState('general')
   const [isSelectingDir, setIsSelectingDir] = useState(false)
+  // 开机自启：真实来源是系统（Windows 注册表），不放进 settings/localStorage，避免与系统状态漂移
+  const [autoLaunch, setAutoLaunch] = useState(false)
+
+  // 打开面板时同步开机自启的真实状态；失败仅记录日志，不影响面板使用
+  useEffect(() => {
+    if (!isOpen) return;
+    isAutostartEnabled()
+      .then((enabled) => setAutoLaunch(enabled))
+      .catch((err) => console.error('读取开机自启状态失败:', err))
+  }, [isOpen])
 
   // 打开时从 localStorage 回读此前保存的完整配置（含线程数/限速等），避免重开后被默认值覆盖
   useEffect(() => {
@@ -82,6 +93,21 @@ export function SettingsPanel({ isOpen, onClose, onSave }: SettingsPanelProps) {
       console.error('选择目录失败:', e)
     } finally {
       setIsSelectingDir(false)
+    }
+  }
+
+  // 开机自启：先乐观更新 UI，失败回滚（Windows 上失败多为注册表无权限或被杀软拦截）
+  const handleToggleAutoLaunch = async (checked: boolean) => {
+    setAutoLaunch(checked)
+    try {
+      if (checked) {
+        await enableAutostart()
+      } else {
+        await disableAutostart()
+      }
+    } catch (err) {
+      setAutoLaunch(!checked)
+      console.error('设置开机自启失败:', err)
     }
   }
 
@@ -183,6 +209,10 @@ export function SettingsPanel({ isOpen, onClose, onSave }: SettingsPanelProps) {
 
               <SettingItem title="下载完成后打开文件夹" description="下载完成后自动打开所在文件夹">
                 <Toggle checked={settings.autoOpenFolder} onChange={(c) => setSettings({...settings, autoOpenFolder: c})} />
+              </SettingItem>
+
+              <SettingItem title="开机自动启动" description="开机后静默启动到系统托盘，不弹出主窗口；点托盘图标即可打开。">
+                <Toggle checked={autoLaunch} onChange={handleToggleAutoLaunch} />
               </SettingItem>
 
               <div className="pt-4 border-t border-gray-100">

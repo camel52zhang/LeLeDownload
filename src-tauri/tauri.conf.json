@@ -1,6 +1,6 @@
 {
     "productName": "LeLeDownload",
-    "version": "26.12.205",
+    "version": "26.12.801",
     "identifier": "com.lele.download",
     "build": {
         "beforeDevCommand": "npm run dev",
@@ -13,6 +13,7 @@
         "windows": [
             {
                 "title": "LeLe Download",
+                "visible": false,
                 "width": 900,
                 "height": 650,
                 "resizable": true,
