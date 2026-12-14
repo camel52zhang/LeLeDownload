@@ -232,3 +232,52 @@ test('resolveVersionPair：与 computeVersionInfo 输出闭环（多日多次出
   }
 });
 
+// ---- AtomGit 镜像版 latest.json：baseUrl 只改 url，其余字段必须完全一致 ----
+
+test('buildLatest：传 baseUrl 时 url 指向该 base（atomgit 形式），其余字段不变', () => {
+  const now = new Date('2026-12-14T01:02:03.000Z');
+  const latest = buildLatest({
+    semver: '26.12.1402', display: '26.12.1402', tag: 'v26.12.1402',
+    repo: 'camel52zhang/LeLeDownload', sig: 'SIG_ATOMGIT',
+    now, baseUrl: 'https://atomgit.com/sinat_33394822/LeLeDownload',
+  });
+  assert.equal(latest.platforms['windows-x86_64'].url,
+    'https://atomgit.com/sinat_33394822/LeLeDownload/releases/download/v26.12.1402/LeLeDownload_v26.12.1402_x64-setup.exe');
+  assert.equal(latest.version, '26.12.1402');
+  assert.equal(latest.pub_date, '2026-12-14T01:02:03.000Z');
+  assert.equal(latest.notes, 'Release v26.12.1402');
+  assert.equal(latest.platforms['windows-x86_64'].signature, 'SIG_ATOMGIT');
+});
+
+test('buildLatest：不传 baseUrl 时仍用 GitHub（变异守卫：把默认 base 拼错必红）', () => {
+  const latest = buildLatest({
+    semver: '26.12.201', display: '26.12.02', tag: 'v26.12.02',
+    repo: 'camel52zhang/LeLeDownload', sig: 'S',
+  });
+  assert.equal(latest.platforms['windows-x86_64'].url,
+    'https://github.com/camel52zhang/LeLeDownload/releases/download/v26.12.02/LeLeDownload_v26.12.02_x64-setup.exe');
+  assert.ok(!latest.platforms['windows-x86_64'].url.includes('atomgit.com'));
+});
+
+test('AtomGit 版与 GitHub 版只有 url 不同：version/signature/pub_date 完全一致（变异守卫）', () => {
+  const args = {
+    semver: '26.12.202', display: '26.12.0202', tag: 'v26.12.0202',
+    repo: 'camel52zhang/LeLeDownload', sig: 'SIG_SHARED',
+    now: new Date('2026-12-02T03:04:05.000Z'),
+  };
+  const gh = buildLatest(args);
+  const ag = buildLatest({ ...args, baseUrl: 'https://atomgit.com/sinat_33394822/LeLeDownload' });
+  assert.equal(ag.version, gh.version, '两版 version 必须来自同一 semver');
+  assert.equal(ag.platforms['windows-x86_64'].signature, gh.platforms['windows-x86_64'].signature,
+    '两版 signature 必须来自同一 exe 的签名');
+  assert.equal(ag.pub_date, gh.pub_date, '同一 now 必须原样透传，不能各自取时间');
+  const ghUrl = gh.platforms['windows-x86_64'].url;
+  const agUrl = ag.platforms['windows-x86_64'].url;
+  assert.notEqual(ghUrl, agUrl, '前提：两版 url 必须可区分');
+  // 把 url 抹平后深比较：证明只有 url 不同
+  const scrub = (o) => ({ ...o, platforms: { 'windows-x86_64': {
+    ...o.platforms['windows-x86_64'], url: '<URL>',
+  } } });
+  assert.deepEqual(scrub(ag), scrub(gh), '除 url 外两个对象必须字节级一致');
+});
+
