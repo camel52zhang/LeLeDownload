@@ -748,11 +748,14 @@ async function handleWetransferCapture(item) {
   };
 }
 
-// Hightail 接管（2026-12 修复）：网页点 DOWNLOAD 触发的 item.url 是
-// download.spaces.hightail.com/api/v1/download/<versionId>?redirectOnError=%2Freceive%2F<shareId>，
+// Hightail 接管（2026-12 修复，12-18 修正反查路径）：网页点 DOWNLOAD 触发的 item.url 是
+// download.spaces.hightail.com/api/v1/download/<versionId>?redirectOnError=<形态>，
 // Chrome 从末段推导出的 item.filename 是 versionId（无后缀），透传给 App 会落盘成错误名/无后缀。
-// 仿 WeTransfer：从直链 redirectOnError 反查 shareId，走官方 resolveHightail 解析出带后缀真名，
-// 并以真名复用通用接管链路（含去重冷却 + 浏览器 headers + 仅 App 接收才取消浏览器下载）。
+// redirectOnError 有两种真实形态（2026-12-18 Playwright 抓包确认）：
+//   A) DOWNLOAD ALL：/receive/<shareId>                         → 直接反查 shareId（旧路径，保留）
+//   B) 单文件 DOWNLOAD：/download-error?...spaceId=sp-xxx        → 从 spaceId 查 shareId（本次修复）
+// 走官方 resolveHightail 解析出带后缀真名，按 versionId 精确匹配后复用通用接管链路
+// （含去重冷却 + 浏览器 headers + 仅 App 接收才取消浏览器下载）。
 // 任何解析失败一律放弃接管、保留浏览器原生下载——其 content-disposition 反而是真名，绝不误伤。
 const hightailCooldownMap = new Map();
 const HIGHTAIL_COOLDOWN_MS = 1500;
@@ -765,10 +768,31 @@ function isHightailCaptureCooling(url) {
 }
 
 async function handleHightailCapture(item) {
-  const shareId = hightailShareIdFromDirectUrl(item.url);
   const versionId = hightailVersionIdFromUrl(item.url);
-  if (!shareId || !versionId) {
-    console.log('[乐乐] Hightail 直链无法反查 shareId/versionId，保留浏览器下载：', item.url);
+  if (!versionId) {
+    console.log('[乐乐] Hightail 直链无法提取 versionId，保留浏览器下载：', item.url);
+    return { ok: false, abandoned: true };
+  }
+  // 反查 shareId 两条路径（2026-12-18 真实抓包）：
+  //   A) DOWNLOAD ALL / 旧形态：redirectOnError=/receive/<shareId> → 直接取。
+  //   B) 单文件 DOWNLOAD（用户截图场景）：redirectOnError=/download-error?...spaceId=sp-xxx
+  //      → 从 spaceId 调 GET /v1/spaces/<spaceId> 取 url 字段反查 shareId。
+  // 上一轮只实现 A，导致 B 反查失败就放弃接管（浏览器原生下载）。
+  let shareId = hightailShareIdFromDirectUrl(item.url);
+  if (!shareId) {
+    const spaceId = hightailSpaceIdFromDirectUrl(item.url);
+    if (spaceId) {
+      try {
+        shareId = await hightailShareIdFromSpaceId(spaceId);
+      } catch (e) {
+        console.log('[乐乐] Hightail 由 spaceId 反查 shareId 失败，保留浏览器下载：', e);
+        notify('Hightail 解析失败，已保留浏览器下载');
+        return { ok: false, error: e };
+      }
+    }
+  }
+  if (!shareId) {
+    console.log('[乐乐] Hightail 直链无法反查 shareId/spaceId，保留浏览器下载：', item.url);
     return { ok: false, abandoned: true };
   }
   let out;
@@ -3287,6 +3311,51 @@ function hightailShareIdFromDirectUrl(url) {
     if (!v) return null;
     return extractHightailShareId('https://spaces.hightail.com' + (v.startsWith('/') ? v : '/' + v));
   } catch (_) { return null; }
+}
+
+// 单文件 DOWNLOAD 直链反查 spaceId（2026-12-18 真实浏览器抓包确认）。
+// redirectOnError 真实形态（URL 解码后）：
+//   /download-error?spaceId=sp-xxx&fileId=fi-xxx&versionId=fv-xxx
+// 编码后即 %2Fdownload-error%3FspaceId%3Dsp-xxx%26fileId%3Dfi-xxx%26versionId%3Dfv-xxx。
+// 注意此形态**不含** /receive/<shareId>，故 hightailShareIdFromDirectUrl 返回 null——
+// 这正是上一轮 Hightail 接管分支未生效的根因。DOWNLOAD ALL 才走 /receive/ 形态。
+// 纯函数：只认 /download-error 路径 + 合法 sp- 前缀 spaceId，畸形输入一律 null。
+function hightailSpaceIdFromDirectUrl(url) {
+  try {
+    const u = new URL(url);
+    const raw = u.searchParams.get('redirectOnError');
+    if (!raw) return null;
+    // searchParams.get 已解一层 URL 编码，raw 形如 /download-error?spaceId=sp-...&fileId=...
+    const q = raw.indexOf('?');
+    const path = q >= 0 ? raw.slice(0, q) : raw;
+    if (!/\/download-error\/?$/.test(path)) return null;
+    const params = new URLSearchParams(q >= 0 ? raw.slice(q + 1) : '');
+    const sp = (params.get('spaceId') || '').trim();
+    return /^sp-[A-Za-z0-9_-]+$/.test(sp) ? sp : null;
+  } catch (_) { return null; }
+}
+
+// 用 spaceId 反查 shareId：GET /api/v1/spaces/<spaceId> → { url: '<shareId>' }。
+// 与 resolveHightail 同域同鉴权要求：先 sessionInfo 建会话 + DNR 注入 Cookie，
+// 再请求 spaces/<spaceId>；失败抛错让调用方走「保留浏览器下载」兜底。
+async function hightailShareIdFromSpaceId(spaceId) {
+  if (!spaceId) return null;
+  let sessionInfo;
+  try {
+    sessionInfo = await fetchJson(HIGHTAIL_API + '/v1/auth/sessionInfo?cacheBuster=' + Date.now(), {
+      headers: { 'User-Agent': HIGHTAIL_UA },
+    }, 15000);
+  } catch (e) {
+    throw new Error('Hightail 建立会话失败：' + String((e && e.message) || e));
+  }
+  const sessionId = String((sessionInfo && sessionInfo.sessionId) || '');
+  if (!sessionId) throw new Error('Hightail 建立会话失败：sessionInfo 未返回 sessionId');
+  await ensureHightailAuthHeaders(sessionId);
+  const space = await fetchJson(HIGHTAIL_API + '/v1/spaces/' + encodeURIComponent(spaceId), {
+    headers: { 'User-Agent': HIGHTAIL_UA },
+  }, 15000);
+  const shareId = String((space && space.url) || '');
+  return shareId || null;
 }
 
 // 从直链 path 末段提取 versionId（用于从解析出的文件列表里匹配到真名）。

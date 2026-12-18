@@ -18,8 +18,11 @@ const FN_NAMES = [
   'extractHightailShareId',
   'isHightailDownloadUrl',
   'hightailShareIdFromDirectUrl',
+  'hightailSpaceIdFromDirectUrl',
+  'hightailShareIdFromSpaceId',
   'hightailVersionIdFromUrl',
   'pickHightailRealName',
+  'handleHightailCapture',
   'ensureHightailAuthHeaders',
   'fetchHightailChildren',
   'resolveHightail',
@@ -63,6 +66,11 @@ function loadRealImpl() {
     parts.push(BG.slice(i, e < 0 ? BG.length : e));
   }
   for (const n of FN_NAMES) parts.push(extractFunction(BG, n));
+  // handleHightailCapture 依赖的通用接管/通知是外部副作用，测试里用可替换的打桩实现。
+  parts.push('async function handleGenericCapture(item, filename) {'
+    + ' if (!globalThis.__captureStub) return { ok: true };'
+    + ' return await globalThis.__captureStub(item, filename); }');
+  parts.push('function notify(message) { if (globalThis.__notifyStub) globalThis.__notifyStub(message); }');
   parts.push('return {' + FN_NAMES.join(',') + '};');
   return new Function(parts.join('\n'))();
 }
@@ -347,6 +355,148 @@ test('[实源] pickHightailRealName 按 versionId 匹配带后缀真名（用户
   assert.equal(IMPL.pickHightailRealName([{ name: 'x.bin', url: 'bad' }], 'bad'), '');
 });
 
+// ------------------ 2026-12-18 修复：单文件 DOWNLOAD 真实链路 ------------------
+// 真实浏览器（Playwright 打开分享页点 DOWNLOAD）抓到的 item.url：单文件下载直链的
+// redirectOnError 是 /download-error?...spaceId=sp-xxx（URL 编码），**没有** /receive/<shareId>。
+const REAL_SINGLE_URL = 'https://download.spaces.hightail.com/api/v1/download/'
+  + 'fv-f73b0de5-2ed3-4035-a3df-2ade30a9d995'
+  + '?redirectOnError=%2Fdownload-error%3FspaceId%3Dsp-9d51d800-80c7-42a0-b49f-7c8b551f91f5'
+  + '%26fileId%3Dfi-89dd15ce-664a-4425-a4d7-819c3ef9dfc0'
+  + '%26versionId%3Dfv-f73b0de5-2ed3-4035-a3df-2ade30a9d995';
+const REAL_SPACE_ID = 'sp-9d51d800-80c7-42a0-b49f-7c8b551f91f5';
+const REAL_SHARE = '6aVSqkBf40';
+function resetCaptureStubs() {
+  globalThis.__captureStub = undefined;
+  globalThis.__notifyStub = undefined;
+}
+
+test('[实源] hightailSpaceIdFromDirectUrl 从真实 /download-error redirectOnError 提取 spaceId', () => {
+  // 变异拦截点：上一轮只认 /receive/，所以这条真实 URL 反查失败 → 放弃接管
+  assert.equal(IMPL.hightailShareIdFromDirectUrl(REAL_SINGLE_URL), null, '前提：/download-error 形态确实拿不到 shareId');
+  assert.equal(IMPL.hightailSpaceIdFromDirectUrl(REAL_SINGLE_URL), REAL_SPACE_ID);
+  // 未编码形态也支持
+  const plain = 'https://download.spaces.hightail.com/api/v1/download/x'
+    + '?redirectOnError=/download-error?spaceId=' + REAL_SPACE_ID + '&fileId=fi-x&versionId=fv-x';
+  assert.equal(IMPL.hightailSpaceIdFromDirectUrl(plain), REAL_SPACE_ID);
+  // /receive/ 形态不应被当成 spaceId（DOWNLOAD ALL 走旧路径）
+  assert.equal(IMPL.hightailSpaceIdFromDirectUrl(DIRECT_URL), null);
+  assert.equal(IMPL.hightailSpaceIdFromDirectUrl('https://download.spaces.hightail.com/api/v1/download/x?redirectOnError=%2Freceive%2Fabc'), null);
+  // 畸形：非 download-error 路径 / 无 spaceId / 非法前缀 / 非 URL 一律 null
+  assert.equal(IMPL.hightailSpaceIdFromDirectUrl('https://download.spaces.hightail.com/api/v1/download/x?redirectOnError=%2Ffoo%3FspaceId%3Dsp-x'), null);
+  assert.equal(IMPL.hightailSpaceIdFromDirectUrl('https://download.spaces.hightail.com/api/v1/download/x?redirectOnError=%2Fdownload-error%3FfileId%3Dfi-x'), null);
+  assert.equal(IMPL.hightailSpaceIdFromDirectUrl('https://download.spaces.hightail.com/api/v1/download/x?redirectOnError=%2Fdownload-error%3FspaceId%3Dnotsp'), null);
+  for (const bad of ['', 'not a url', null, undefined]) {
+    assert.equal(IMPL.hightailSpaceIdFromDirectUrl(bad), null);
+  }
+});
+
+test('[实源] hightailShareIdFromSpaceId 走 spaces/<spaceId> 反查 shareId 并注入 DNR Cookie', async () => {
+  mockChrome();
+  const calls = mockFetch((u) => {
+    if (u.includes('/auth/sessionInfo')) return sessionInfo();
+    if (u.includes('/spaces/' + REAL_SPACE_ID)) return res({ url: REAL_SHARE, id: REAL_SPACE_ID, status: 'SEND' });
+    return null;
+  });
+  const share = await IMPL.hightailShareIdFromSpaceId(REAL_SPACE_ID);
+  assert.equal(share, REAL_SHARE);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].url.includes('/auth/sessionInfo'));
+  assert.ok(calls[1].url.includes('/spaces/' + REAL_SPACE_ID));
+  assert.equal(dnrRules.length, 1, '应注入 Cookie/Referer 会话规则');
+  // 空 spaceId 直接返回 null（调用方据此放弃接管），不抛异常也不发请求
+  assert.equal(await IMPL.hightailShareIdFromSpaceId(''), null);
+  // sessionInfo 失败时抛错，交给调用方兜底
+  mockFetch((u) => (u.includes('/auth/sessionInfo') ? res('<html>err</html>', { status: 500 }) : null));
+  await assert.rejects(() => IMPL.hightailShareIdFromSpaceId(REAL_SPACE_ID), /建立会话失败/);
+});
+
+test('[实源] handleHightailCapture 单文件 DOWNLOAD：spaceId→shareId→resolveHightail→带真名接管', async () => {
+  mockChrome();
+  const seen = [];
+  globalThis.__captureStub = async (item, filename) => { seen.push({ item, filename }); return { ok: true }; };
+  globalThis.__notifyStub = () => {};
+  const twoFiles = [
+    oneFile({ name: 'AUG 27 - SLEEK ZEBRA LG - 11WX12.5H IN RPT.tif', versionId: 'fv-f73b0de5-2ed3-4035-a3df-2ade30a9d995' }),
+    oneFile({
+      name: 'Screenshot 2026-11-23 at 1.57.16 PM.png',
+      versionId: 'fv-94952a98-9193-4454-89fd-f2e5930368a8',
+      fileId: 'fi-e9e61091-477c-4e04-8219-46de23879606',
+      size: 3448319,
+    }),
+  ];
+  mockFetch((u) => {
+    if (u.includes('/auth/sessionInfo')) return sessionInfo();
+    if (u.includes('/spaces/') && !u.includes('/spaces/url/') && !u.includes('/spacetags/') && u.includes(REAL_SPACE_ID)) {
+      return res({ id: REAL_SPACE_ID, url: REAL_SHARE, status: 'SEND' });
+    }
+    if (u.includes('/spaces/url/')) return res({ id: SPACE_ID, status: 'SEND', url: SHARE });
+    if (u.includes('/files/') && u.includes('/untagged')) return listing(twoFiles);
+    return null;
+  });
+  const out = await IMPL.handleHightailCapture({ url: REAL_SINGLE_URL, filename: 'fv-f73b0de5-2ed3-4035-a3df-2ade30a9d995' });
+  assert.equal(out.ok, true);
+  assert.equal(seen.length, 1, '成功反查真名后应走通用接管');
+  assert.equal(seen[0].filename, 'AUG 27 - SLEEK ZEBRA LG - 11WX12.5H IN RPT.tif', '应下发带后缀真名而非 versionId');
+  assert.ok(lastCalls.some((c) => c.url.includes('/spaces/' + REAL_SPACE_ID)), '应请求 spaces/<spaceId> 反查 shareId');
+  assert.ok(lastCalls.some((c) => c.url.includes('/spaces/url/' + REAL_SHARE)), '反查到 shareId 后应复用 resolveHightail');
+});
+
+test('[实源] DOWNLOAD ALL 真实 URL（path 是 spaceId）安全降级，不误判不崩溃', async () => {
+  mockChrome();
+  resetCaptureStubs();
+  let captured = 0;
+  globalThis.__captureStub = async () => { captured++; return { ok: true }; };
+  mockFetch(standardRouter({ '': [oneFile()] }));
+  // 真实 DOWNLOAD ALL：path 段是 spaceId，versionIdFromUrl 会拿到 'sp-...'，
+  // 该值匹配不到任何文件 versionId → pickHightailRealName 返回空 → 放弃接管。
+  const allUrl = 'https://download.spaces.hightail.com/api/v1/download/' + SPACE_ID
+    + '?downloadFile=true&redirectOnError=%2Freceive%2F' + SHARE;
+  assert.equal(IMPL.isHightailDownloadUrl(allUrl), true, 'DOWNLOAD ALL 应命中 Hightail 分支');
+  assert.equal(IMPL.hightailShareIdFromDirectUrl(allUrl), SHARE, 'DOWNLOAD ALL 走 /receive/ 反查');
+  assert.equal(IMPL.hightailSpaceIdFromDirectUrl(allUrl), null, 'DOWNLOAD ALL 不触发 spaceId 反查');
+  const out = await IMPL.handleHightailCapture({ url: allUrl, filename: SPACE_ID });
+  assert.equal(out.ok, false, '匹配不到单文件真名应放弃接管');
+  assert.equal(captured, 0, '绝不误下发 spaceId 当文件名');
+});
+
+test('[实源] handleHightailCapture /receive/ 旧路径（DOWNLOAD ALL）不回归', async () => {
+  mockChrome();
+  resetCaptureStubs();
+  const seen = [];
+  globalThis.__captureStub = async (item, filename) => { seen.push(filename); return { ok: true }; };
+  mockFetch(standardRouter({ '': [oneFile()] }));
+  // path 末段 versionId 与 files[].versionId 一致，走 /receive/ 反查即可
+  const out = await IMPL.handleHightailCapture({ url: DIRECT_URL, filename: 'fv-7b61e904-539a-4231-836a-71e3128406d3' });
+  assert.equal(out.ok, true);
+  assert.equal(seen[0], oneFile().name);
+  assert.ok(lastCalls.some((c) => c.url.includes('/spaces/url/' + SHARE)), '旧路径直接反查 shareId，不请求 spaces/<spaceId>');
+  assert.ok(!lastCalls.some((c) => c.url.match(/\/spaces\/sp-/)), '旧路径不应触发 spaceId 反查');
+});
+
+test('[实源] handleHightailCapture 单文件反查失败时安全降级，不下发不崩溃', async () => {
+  mockChrome();
+  let notified = '';
+  globalThis.__notifyStub = (m) => { notified = m; };
+  let captured = 0;
+  globalThis.__captureStub = async () => { captured++; return { ok: true }; };
+  mockFetch((u) => {
+    if (u.includes('/auth/sessionInfo')) return sessionInfo();
+    if (u.includes('/spaces/')) return res('<html>err</html>', { status: 500 });
+    return null;
+  });
+  const out = await IMPL.handleHightailCapture({ url: REAL_SINGLE_URL, filename: 'fv-x' });
+  assert.equal(out.ok, false);
+  assert.equal(captured, 0, '解析失败绝不能下发/取消浏览器下载');
+  assert.ok(notified.includes('保留浏览器下载'), '应提示用户已保留浏览器下载');
+});
+
+test('[实源] handleHightailCapture 无法反查 shareId/spaceId 时直接放弃', async () => {
+  mockChrome();
+  globalThis.__captureStub = async () => { throw new Error('不应被调用'); };
+  const out = await IMPL.handleHightailCapture({ url: 'https://download.spaces.hightail.com/api/v1/download/fv-x', filename: 'fv-x' });
+  assert.deepEqual({ ok: out.ok, abandoned: out.abandoned }, { ok: false, abandoned: true });
+});
+
 // ------------------ 变异守卫：源码关键片段必须存在 ------------------
 test('[实源] 源码关键契约防变异', () => {
   assert.ok(BG.includes("case 'hightail': return await resolveHightail(req.url, req.pwd);"), 'dispatcher 必须挂载 hightail');
@@ -355,4 +505,8 @@ test('[实源] 源码关键契约防变异', () => {
   assert.ok(BG.includes("'Cookie': 'sessionId=' + sessionId"), '回传 App 的 Cookie 头不可丢');
   assert.ok(BG.includes('if (isHightailDownloadUrl(item.url))'), 'onCreated 必须挂载 Hightail 接管分支');
   assert.ok(BG.includes('handleHightailCapture(item).catch('), 'Hightail 接管异常必须保留浏览器下载兜底');
+  // 2026-12-18 修复变异守卫：两条 shareId 反查路径都必须存在
+  assert.ok(BG.includes('function hightailSpaceIdFromDirectUrl(url)'), '必须有 /download-error spaceId 反查纯函数');
+  assert.ok(BG.includes('async function hightailShareIdFromSpaceId(spaceId)'), '必须有 spaces/<spaceId> 反查函数');
+  assert.ok(BG.includes('if (!shareId) {\n    const spaceId = hightailSpaceIdFromDirectUrl(item.url);'), 'handleHightailCapture 必须在旧路径失败时回退 spaceId 路径');
 });
