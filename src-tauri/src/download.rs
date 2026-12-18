@@ -181,7 +181,8 @@ fn pick_explicit_filename(explicit: Option<&str>) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
         .filter(|s| !looks_like_url_query_string(s))
         .map(|s| {
-            let cleaned = sanitize_filename(s);
+            // 显式名（扩展 item.filename / 网盘透传）可能是 percent 编码，先安全解码一次再清洗
+            let cleaned = sanitize_filename(&percent_decode_filename(s));
             if cleaned.is_empty() {
                 "download".to_string()
             } else {
@@ -270,6 +271,10 @@ fn resolve_unique_path_reserving(
 
 /// 解析 content-disposition 头：优先 RFC 5987 `filename*=UTF-8''...`（Unicode），
 /// 再回退到传统 `filename="..."`。两者都无则返回 None。
+///
+/// 契约：本函数是 header 来源的**唯一解码点**——两分支都在此解码一次后返回，
+/// 输出保证「已解码」。下游（resolve_one_shot_filename / extract_filename）不得再解，
+/// 否则双重编码串（如 `%2520`）会被二次解开成空格。
 fn parse_content_disposition(disposition: &str) -> Option<String> {
     for seg in disposition.split(';') {
         let seg = seg.trim();
@@ -277,7 +282,7 @@ fn parse_content_disposition(disposition: &str) -> Option<String> {
             let val = &seg["filename*=".len()..];
             // 形如 UTF-8''%E4%B8%AD%E6%96%87.txt
             if let Some(encoded) = val.splitn(2, "''").nth(1) {
-                let decoded = percent_decode(encoded);
+                let decoded = percent_decode_filename(encoded);
                 if !decoded.is_empty() {
                     return Some(decoded);
                 }
@@ -288,7 +293,8 @@ fn parse_content_disposition(disposition: &str) -> Option<String> {
         let name = name.split(';').next().unwrap_or(name);
         let name = name.trim_matches('"').trim_matches('\'').trim();
         if !name.is_empty() {
-            return Some(name.to_string());
+            // 传统分支同样在此解码一次，保证输出「已解码」的统一契约。
+            return Some(percent_decode_filename(name));
         }
     }
     None
@@ -321,6 +327,52 @@ fn hex_val(c: u8) -> Option<u8> {
     }
 }
 
+/// 对「可能是 percent 编码」的文件名安全地解码一次（BugFix 12-18：home_PVE%E6%81%B4%E6%80%BB）。
+///
+/// 下载链路上多条来源都可能把中文写成 `%E6%81%B4...` 形式而从未解码：
+/// - content-disposition 的传统 `filename="..."` 分支（`filename*` RFC5987 分支已解码）；
+/// - URL 末段兜底（`url::Url::path_segments()` 返回的是 percent 编码形态）；
+/// - 扩展透传的显式名（Chrome 从 URL 推导 `item.filename` 时可能保留编码）。
+///
+/// 只在「确实含合法 `%XX`、解码后字节是严格合法 UTF-8、且结果与原串不同」时才采用解码值，
+/// 否则原样返回。以下情形保持不变：
+/// - 已解码的中文真名（网盘解析透传，本就没有 `%`）；
+/// - 文件名里字面的 `%` 后跟非 hex（不构成有效编码，不变）；
+/// - 解码后非 UTF-8（如 `%E6%81` 被截断）——保留原文而非产生 replacement char。
+///
+/// ⚠️ 非幂等：本函数只解码一层（f(x)≠x 时替换），**不保证 f(f(x))=f(x)**。
+/// 双重编码串会被逐层解开，例如 `%2520abc.txt` → 一次 `%20abc.txt` → 两次 ` abc.txt`。
+/// 因此调用方契约是「每个来源恰好解码一次」：`parse_content_disposition`（含 RFC5987 分支）
+/// 与 `query_pairs()` 已在各自入口解过一层，下游不得再解；只有 URL 末段兜底（`path_segments`
+/// 返回编码形态）与扩展透传的显式名才在汇聚点解一次。禁止对同一串重复调用本函数。
+fn percent_decode_filename(name: &str) -> String {
+    let bytes = name.as_bytes();
+    // 快速路径：没有任何合法 `%XX` 序列时零分配直接返回。
+    let has_escape = (0..bytes.len().saturating_sub(2))
+        .any(|i| bytes[i] == b'%' && hex_val(bytes[i + 1]).is_some() && hex_val(bytes[i + 2]).is_some());
+    if !has_escape {
+        return name.to_string();
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(decoded) if decoded != name => decoded,
+        _ => name.to_string(),
+    }
+}
+
 /// 从「下载那一次 GET」的响应头里解析一次性签名 URL（Google Slides /export/）
 /// 的真实文件名。主路径是 content-disposition（filename* RFC5987 优先），
 /// 缺失时退到 URL 末段（文档 ID）并按 exportFormat / content-type 补正确后缀。
@@ -345,7 +397,15 @@ fn resolve_one_shot_filename(
         })?,
     };
 
-    let name = sanitize_filename(&stem_source);
+    // 解码责任按来源分摊，每个来源恰好一次：
+    // - header 来源（had_header）已由 parse_content_disposition 解码，禁止二次解码；
+    // - URL 末段兜底（path_segments 返回 percent 编码形态）在此解码一次。
+    let stem = if had_header {
+        stem_source
+    } else {
+        percent_decode_filename(&stem_source)
+    };
+    let name = sanitize_filename(&stem);
     if name.is_empty() {
         return None;
     }
@@ -1874,9 +1934,15 @@ impl DownloadManager {
             let last = parsed.path_segments()
                 .and_then(|segments| segments.last())
                 .unwrap_or("download");
-            filename = Some(last.to_string());
+            // 唯一未解码来源：path_segments 返回 percent 编码形态，在此就地解码一次。
+            filename = Some(percent_decode_filename(last));
         }
 
+        // 解码责任已在各来源就地完成、且每处恰好一次：
+        // - header 来源：parse_content_disposition 两分支已解码；
+        // - query 来源：query_pairs 已自动解码；
+        // - URL 末段：上一分支就地解码。
+        // 汇聚点禁止再解——否则双重编码串（%2520）会被二次破坏成空格（QA 中级别发现）。
         // 清洗：去除路径穿越与 Windows/macOS 非法字符，避免写出越界文件或非法名
         let cleaned = sanitize_filename(&filename.unwrap());
         let cleaned = if cleaned.is_empty() { "download".to_string() } else { cleaned };
@@ -2213,6 +2279,101 @@ pub fn normalize_restored_status(task: &mut DownloadTask) -> bool {
 mod tests {
     use super::*;
     use std::time::Duration as StdDuration;
+
+    // ===== percent 编码文件名解码（BugFix 12-18）=====
+
+    #[test]
+    fn test_percent_decode_legacy_filename_encoded_chinese() {
+        // content-disposition 传统 filename="..." 里塞了 percent 编码的中文。
+        // 「怜总」的正确 UTF-8 percent 编码 = %E6%80%9C%E6%80%BB（E6 80 9C=怜，E6 80 BB=总）。
+        let disposition = "attachment; filename=\"home_PVE%E6%80%9C%E6%80%BB.xx.xlsx\"";
+        // header 来源：parse_content_disposition 是唯一解码点，输出即「已解码」
+        let from_header = parse_content_disposition(disposition).unwrap();
+        assert_eq!(from_header, "home_PVE怜总.xx.xlsx");
+        // 端到端：one_shot 入口直接采用已解码的 header 名，不再二次解码
+        let url = "https://example.com/fdownload/home_PVE%E6%80%9C%E6%80%BB.xx.xlsx?mode=download";
+        assert_eq!(
+            resolve_one_shot_filename(url, Some(disposition), None).as_deref(),
+            Some("home_PVE怜总.xx.xlsx")
+        );
+        // 忠实解码：用户截图里的原始字节 %E6%81%B4%E6%80%BB 实际是「恴总」而非「怜总」
+        // （截图中文标注与编码不符）。本函数按字节忠实解码、不改字，编码本身如此则解出恴总即正确。
+        assert_eq!(
+            percent_decode_filename("home_PVE%E6%81%B4%E6%80%BB.xx.xlsx"),
+            "home_PVE恴总.xx.xlsx"
+        );
+    }
+
+    #[test]
+    fn test_percent_decode_url_last_segment_encoded_chinese() {
+        // 兜底来源：URL 末段是 percent 编码中文（path_segments 返回编码形态）
+        // 「霜叶8」正确 UTF-8 percent 编码 = %E9%9C%9C%E5%8F%B6%38
+        let url = "http://homemate.site:45601/fdownload/%E9%9C%9C%E5%8F%B6%38.txt?data=xx&mode=download";
+        assert_eq!(percent_decode_filename("%E9%9C%9C%E5%8F%B6%38.txt"), "霜叶8.txt");
+        assert_eq!(
+            resolve_one_shot_filename(url, None, None).as_deref(),
+            Some("霜叶8.txt")
+        );
+        // 用户截图原始字节 %E9%9C%8A%E6%9F%9C8 忠实解码为「霊柜8」
+        assert_eq!(percent_decode_filename("%E9%9C%8A%E6%9F%9C8.txt"), "霊柜8.txt");
+    }
+
+    #[test]
+    fn test_percent_decode_does_not_break_decoded_names() {
+        // 幂等：已解码中文名、英文名、RFC5987 已解结果均不受影响
+        assert_eq!(percent_decode_filename("怜总.txt"), "怜总.txt");
+        assert_eq!(percent_decode_filename("report-2026.pdf"), "report-2026.pdf");
+        assert_eq!(percent_decode_filename("FAR EAST FALL 2027.pptx"), "FAR EAST FALL 2027.pptx");
+        // 字面 % 后跟非 hex，不构成有效编码 → 保留
+        assert_eq!(percent_decode_filename("100%done.txt"), "100%done.txt");
+        // 截断的多字节序列（%E6%81 非合法 UTF-8）→ 保留原文，不产生 replacement char
+        assert_eq!(percent_decode_filename("half%E6%81.txt"), "half%E6%81.txt");
+        // 网盘透传的真名（未编码中文）在显式名入口不被破坏
+        assert_eq!(
+            pick_explicit_filename(Some("【中国地域文化丛书】中州文化.pdf")),
+            Some("【中国地域文化丛书】中州文化.pdf".to_string())
+        );
+    }
+
+    #[test]
+    fn test_percent_decode_mixed_scenario() {
+        // 编码中文 + 未编码英文 + 数字 + 编码后缀混合，一次解码到位
+        assert_eq!(
+            percent_decode_filename("home_PVE%E6%80%9C%E6%80%BB_001.x%6Csx"),
+            "home_PVE怜总_001.xlsx"
+        );
+        // 显式名入口：扩展透传的 percent 编码名也应解码；未编码真名保持不变
+        assert_eq!(
+            pick_explicit_filename(Some("home_PVE%E6%80%9C%E6%80%BB.xx.xlsx")),
+            Some("home_PVE怜总.xx.xlsx".to_string())
+        );
+        assert_eq!(
+            pick_explicit_filename(Some("霜叶8.txt")),
+            Some("霜叶8.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn test_no_double_decode_double_encoded_name() {
+        // QA 中级别发现：percent_decode_filename 非幂等（f(f(x)) 可能 != f(x)）。
+        // `%2520` 解一次是字面 `%20`，解两次会变成空格。防护靠「每来源恰好解码一次」的调用契约，
+        // 而非函数自身幂等。此处记录分解行为，并验证 header 端到端只解一层不被破坏。
+        assert_eq!(percent_decode_filename("%2520abc.txt"), "%20abc.txt");
+        assert_eq!(percent_decode_filename("%20abc.txt"), " abc.txt"); // 确认非幂等（分解记录）
+
+        // header 双重编码文件名：parse 解一层 → 字面 %20 保留，下游不再解 → 不被破坏成空格。
+        let disposition = "attachment; filename=\"%2520report.txt\"";
+        let from_header = parse_content_disposition(disposition).unwrap();
+        assert_eq!(from_header, "%20report.txt", "header 只解一层，字面 %20 保留");
+        assert_eq!(
+            resolve_one_shot_filename(
+                "https://doc-0c-3k-slides.googleusercontent.com/export/x/DOCID?exportFormat=txt",
+                Some(disposition),
+                None,
+            ).as_deref(),
+            Some("%20report.txt"), // 端到端不再二次解成 " report.txt"
+        );
+    }
 
     // ===== one_shot 真实文件名（BugFix 26.11.19）=====
 

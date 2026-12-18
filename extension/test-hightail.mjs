@@ -16,6 +16,10 @@ const BG = fs.readFileSync(new URL('./background.js', import.meta.url), 'utf8');
 const FN_NAMES = [
   'detectNetdiskPlatform',
   'extractHightailShareId',
+  'isHightailDownloadUrl',
+  'hightailShareIdFromDirectUrl',
+  'hightailVersionIdFromUrl',
+  'pickHightailRealName',
   'ensureHightailAuthHeaders',
   'fetchHightailChildren',
   'resolveHightail',
@@ -283,10 +287,72 @@ test('[实源] ensureHightailAuthHeaders 在无 chrome/DNR 时静默降级不抛
   }
 });
 
+// ------------------ 网页 DOWNLOAD 接管：从直链反查真名 ------------------
+const DIRECT_URL = 'https://download.spaces.hightail.com/api/v1/download/'
+  + 'fv-7b61e904-539a-4231-836a-71e3128406d3?redirectOnError=%2Freceive%2F' + SHARE;
+
+test('[实源] isHightailDownloadUrl 精确匹配下载直链，不误伤 share/API/相似域', () => {
+  assert.equal(IMPL.isHightailDownloadUrl(DIRECT_URL), true);
+  assert.equal(IMPL.isHightailDownloadUrl('https://download.spaces.hightail.com/api/v1/download/abc'), true);
+  // 变异拦截点：分享页、API 域、伪装域都不能命中，否则通用接管会被误伤
+  assert.equal(IMPL.isHightailDownloadUrl(SHARE_URL), false);
+  assert.equal(IMPL.isHightailDownloadUrl('https://api.spaces.hightail.com/api/v1/download/abc'), false);
+  assert.equal(IMPL.isHightailDownloadUrl('https://download.spaces.hightail.com.evil.com/api/v1/download/abc'), false);
+  assert.equal(IMPL.isHightailDownloadUrl('https://download.spaces.hightail.com/receive/abc'), false);
+  for (const bad of ['', 'not a url', null, undefined]) {
+    assert.equal(IMPL.isHightailDownloadUrl(bad), false, '畸形输入应为 false：' + String(bad));
+  }
+});
+
+test('[实源] hightailShareIdFromDirectUrl 从 redirectOnError 反查 shareId', () => {
+  assert.equal(IMPL.hightailShareIdFromDirectUrl(DIRECT_URL), SHARE);
+  // redirectOnError 未编码形式也能处理
+  const plain = 'https://download.spaces.hightail.com/api/v1/download/x?redirectOnError=/receive/' + SHARE;
+  assert.equal(IMPL.hightailShareIdFromDirectUrl(plain), SHARE);
+  // 无 redirectOnError / 非 receive 路径 → null
+  assert.equal(IMPL.hightailShareIdFromDirectUrl('https://download.spaces.hightail.com/api/v1/download/x'), null);
+  assert.equal(IMPL.hightailShareIdFromDirectUrl('https://download.spaces.hightail.com/api/v1/download/x?redirectOnError=%2Ffoo%2Fbar'), null);
+  for (const bad of ['', 'not a url', null, undefined]) {
+    assert.equal(IMPL.hightailShareIdFromDirectUrl(bad), null);
+  }
+});
+
+test('[实源] hightailVersionIdFromUrl 提取 versionId 用于真名匹配', () => {
+  assert.equal(IMPL.hightailVersionIdFromUrl(DIRECT_URL), 'fv-7b61e904-539a-4231-836a-71e3128406d3');
+  assert.equal(IMPL.hightailVersionIdFromUrl('https://download.spaces.hightail.com/api/v1/download/abc/'), 'abc');
+  assert.equal(IMPL.hightailVersionIdFromUrl(SHARE_URL), null);
+  for (const bad of ['', 'not a url', null, undefined]) {
+    assert.equal(IMPL.hightailVersionIdFromUrl(bad), null);
+  }
+});
+
+test('[实源] pickHightailRealName 按 versionId 匹配带后缀真名（用户当前案例）', () => {
+  const files = [
+    { name: 'AUG 27 - SLEEK ZEBRA LG - 1TW812.5H IN RPT.tif', url: 'https://download.spaces.hightail.com/api/v1/download/fv-zebra' },
+    { name: 'Screenshot 2026-11-23 at 1.57.16 PM.png', url: DIRECT_URL },
+  ];
+  // 用第二条（截图文件）的 versionId 应精确拿到带 .png 后缀的真名
+  assert.equal(
+    IMPL.pickHightailRealName(files, 'fv-7b61e904-539a-4231-836a-71e3128406d3'),
+    'Screenshot 2026-11-23 at 1.57.16 PM.png'
+  );
+  // 第一条：.tif 后缀真名
+  assert.equal(IMPL.pickHightailRealName(files, 'fv-zebra'), 'AUG 27 - SLEEK ZEBRA LG - 1TW812.5H IN RPT.tif');
+  // 未匹配 / 畸形输入 → 空串（触发放弃接管兜底）
+  assert.equal(IMPL.pickHightailRealName(files, 'fv-unknown'), '');
+  assert.equal(IMPL.pickHightailRealName([], 'fv-zebra'), '');
+  assert.equal(IMPL.pickHightailRealName(files, ''), '');
+  assert.equal(IMPL.pickHightailRealName(null, 'fv-zebra'), '');
+  // 畸形 url 条目不抛异常
+  assert.equal(IMPL.pickHightailRealName([{ name: 'x.bin', url: 'bad' }], 'bad'), '');
+});
+
 // ------------------ 变异守卫：源码关键片段必须存在 ------------------
 test('[实源] 源码关键契约防变异', () => {
   assert.ok(BG.includes("case 'hightail': return await resolveHightail(req.url, req.pwd);"), 'dispatcher 必须挂载 hightail');
   assert.ok(BG.includes("h === 'spaces.hightail.com' || h.endsWith('.spaces.hightail.com')"), '平台识别必须精确匹配');
   assert.ok(BG.includes('https://download.spaces.hightail.com/api/v1/download/'), '下载直链基址不可改');
   assert.ok(BG.includes("'Cookie': 'sessionId=' + sessionId"), '回传 App 的 Cookie 头不可丢');
+  assert.ok(BG.includes('if (isHightailDownloadUrl(item.url))'), 'onCreated 必须挂载 Hightail 接管分支');
+  assert.ok(BG.includes('handleHightailCapture(item).catch('), 'Hightail 接管异常必须保留浏览器下载兜底');
 });

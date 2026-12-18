@@ -748,6 +748,47 @@ async function handleWetransferCapture(item) {
   };
 }
 
+// Hightail 接管（2026-12 修复）：网页点 DOWNLOAD 触发的 item.url 是
+// download.spaces.hightail.com/api/v1/download/<versionId>?redirectOnError=%2Freceive%2F<shareId>，
+// Chrome 从末段推导出的 item.filename 是 versionId（无后缀），透传给 App 会落盘成错误名/无后缀。
+// 仿 WeTransfer：从直链 redirectOnError 反查 shareId，走官方 resolveHightail 解析出带后缀真名，
+// 并以真名复用通用接管链路（含去重冷却 + 浏览器 headers + 仅 App 接收才取消浏览器下载）。
+// 任何解析失败一律放弃接管、保留浏览器原生下载——其 content-disposition 反而是真名，绝不误伤。
+const hightailCooldownMap = new Map();
+const HIGHTAIL_COOLDOWN_MS = 1500;
+function isHightailCaptureCooling(url) {
+  const now = Date.now();
+  const last = hightailCooldownMap.get(url) || 0;
+  if (now - last < HIGHTAIL_COOLDOWN_MS) return true;
+  hightailCooldownMap.set(url, now);
+  return false;
+}
+
+async function handleHightailCapture(item) {
+  const shareId = hightailShareIdFromDirectUrl(item.url);
+  const versionId = hightailVersionIdFromUrl(item.url);
+  if (!shareId || !versionId) {
+    console.log('[乐乐] Hightail 直链无法反查 shareId/versionId，保留浏览器下载：', item.url);
+    return { ok: false, abandoned: true };
+  }
+  let out;
+  try {
+    out = await resolveHightail('https://spaces.hightail.com/receive/' + shareId);
+  } catch (e) {
+    console.log('[乐乐] Hightail 官方解析失败，保留浏览器下载：', e);
+    notify('Hightail 解析失败，已保留浏览器下载');
+    return { ok: false, error: e };
+  }
+  const realName = pickHightailRealName((out && out.files) || [], versionId);
+  if (!realName) {
+    console.log('[乐乐] Hightail 解析未匹配到该文件真名，保留浏览器下载：', item.url);
+    return { ok: false, error: new Error('未匹配到真名') };
+  }
+  console.log('[乐乐] Hightail 接管：versionId=' + versionId + ' -> ' + realName);
+  // 复用通用接管：去重、带浏览器 headers 下发、仅 App 接收才取消浏览器下载。
+  return await handleGenericCapture(item, realName);
+}
+
 // 自动接管：浏览器开始任何 http(s) 下载时，交由乐乐下载器接管（类似 IDM 体验）。
 // 通用分支带浏览器请求上下文（Anubis 反爬站点如维基文库导出必需）；
 // WeTransfer 原生下载（/download/ 代理）额外带浏览器头，确保 App 端能真正下到正确文件。
@@ -769,6 +810,19 @@ chrome.downloads.onCreated.addListener((item) => {
     // 保证 listener 不抛未捕获异常，且任何异常都保留浏览器原生下载不误伤。
     handleWetransferCapture(item).catch((e) => {
       console.log('[乐乐] WeTransfer 接管异常，保留浏览器下载：', e);
+    });
+    return;
+  }
+
+  // Hightail 下载直链：item.filename 是无后缀 versionId，改用官方解析链路拿真名（含去重冷却）。
+  if (isHightailDownloadUrl(item.url)) {
+    console.log('[乐乐] 检测到 Hightail 下载，改用官方解析链路接管：', item.url);
+    if (isHightailCaptureCooling(item.url)) {
+      console.log('[乐乐] Hightail 接管冷却中，跳过重复触发：', item.url);
+      return;
+    }
+    handleHightailCapture(item).catch((e) => {
+      console.log('[乐乐] Hightail 接管异常，保留浏览器下载：', e);
     });
     return;
   }
@@ -3211,6 +3265,48 @@ function extractHightailShareId(rawUrl) {
     const m = u.pathname.match(/\/receive\/([A-Za-z0-9_-]+)/);
     return m ? m[1] : null;
   } catch (_) { return null; }
+}
+
+// Hightail 下载直链：https://download.spaces.hightail.com/api/v1/download/<versionId>?redirectOnError=%2Freceive%2F<shareId>
+// 纯函数：精确匹配下载域 + /api/v1/download/ 路径，避免误伤 share/receive/API 等其它 Hightail URL。
+function isHightailDownloadUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const u = new URL(url);
+    return u.hostname.toLowerCase() === 'download.spaces.hightail.com'
+      && u.pathname.toLowerCase().indexOf('/api/v1/download/') === 0;
+  } catch (_) { return false; }
+}
+
+// 从直链的 redirectOnError 查询参数反查 shareId（值形如 /receive/<shareId>，URL 编码后 %2Freceive%2Fxxx）。
+// 这是网页点 DOWNLOAD 时把直链映射回官方解析源的关键：直链 path 本身只有 versionId，没有 /receive/。
+function hightailShareIdFromDirectUrl(url) {
+  try {
+    const u = new URL(url);
+    const v = u.searchParams.get('redirectOnError');
+    if (!v) return null;
+    return extractHightailShareId('https://spaces.hightail.com' + (v.startsWith('/') ? v : '/' + v));
+  } catch (_) { return null; }
+}
+
+// 从直链 path 末段提取 versionId（用于从解析出的文件列表里匹配到真名）。
+function hightailVersionIdFromUrl(url) {
+  try {
+    const m = new URL(url).pathname.match(/\/download\/([^/]+)\/?$/);
+    return m ? decodeURIComponent(m[1]) : null;
+  } catch (_) { return null; }
+}
+
+// 从 resolveHightail 返回的文件列表里，按 versionId 匹配出带后缀的真文件名。
+function pickHightailRealName(files, versionId) {
+  if (!versionId || !Array.isArray(files)) return '';
+  for (const f of files) {
+    try {
+      const m = new URL(String(f.url || '')).pathname.match(/\/download\/([^/]+)\/?$/);
+      if (m && decodeURIComponent(m[1]) === versionId) return String(f.name || '');
+    } catch (_) { /* 畸形 url：跳过 */ }
+  }
+  return '';
 }
 
 // DNR 注入 Cookie/Referer 到 api.spaces.hightail.com（Cookie 是 forbidden header，fetch 无法手设）
