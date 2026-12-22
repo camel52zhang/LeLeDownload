@@ -23,28 +23,105 @@ fn settings_path() -> PathBuf {
         .join("settings.json")
 }
 
+// 读取 settings.json 为 JSON 对象；文件缺失/损坏/非对象时回退空对象。
+fn read_settings_at(p: &std::path::Path) -> serde_json::Value {
+    let content = match fs::read_to_string(p) {
+        Ok(c) => c,
+        Err(_) => return serde_json::json!({}),
+    };
+    match serde_json::from_str::<serde_json::Value>(&content) {
+        Ok(v) if v.is_object() => v,
+        _ => serde_json::json!({}),
+    }
+}
+
+fn write_settings_at(p: &std::path::Path, v: &serde_json::Value) -> Result<(), String> {
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let s = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
+    fs::write(p, s).map_err(|e| e.to_string())
+}
+
+fn save_download_dir_at(p: &std::path::Path, dir: &str) -> Result<(), String> {
+    if dir.trim().is_empty() {
+        return Ok(());
+    }
+    // 合并写入：保留 settings.json 里已有的其它字段（如 dir_prompted），
+    // 旧实现直接覆盖整个文件，会把其它设置冲掉。
+    let mut v = read_settings_at(p);
+    v["download_dir"] = serde_json::Value::String(dir.to_string());
+    write_settings_at(p, &v)
+}
+
+/// 是否需要在首次下载前提示用户选择保存位置。
+/// 已提示过（dir_prompted=true）或已保存过目录（兼容老版本用户）都不再提示。
+fn needs_download_dir_prompt_at(p: &std::path::Path) -> bool {
+    let v = read_settings_at(p);
+    let prompted = v
+        .get("dir_prompted")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let has_dir = v
+        .get("download_dir")
+        .and_then(|x| x.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    !prompted && !has_dir
+}
+
 /// 读取用户配置的首选下载目录；未配置或文件不存在时返回 None，调用方应回退系统默认目录。
 pub fn load_download_dir() -> Option<String> {
-    let content = fs::read_to_string(settings_path()).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let v = read_settings_at(&settings_path());
     v.get("download_dir")
         .and_then(|x| x.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
 }
 
-/// 持久化首选下载目录到 settings.json，供桥接/默认路径读取。
-pub fn save_download_dir(dir: &str) -> Result<(), String> {
-    if dir.trim().is_empty() {
-        return Ok(());
+/// 保存目录并标记已完成首次提示（供设置面板保存与首次提示确认共用）。
+fn mark_download_dir_configured_at(p: &std::path::Path, dir: &str) -> Result<(), String> {
+    save_download_dir_at(p, dir)?;
+    let mut v = read_settings_at(p);
+    v["dir_prompted"] = serde_json::Value::Bool(true);
+    write_settings_at(p, &v)
+}
+
+/// 设置面板保存时调用：保存目录并视为已完成首次提示。
+pub fn mark_download_dir_configured(dir: &str) -> Result<(), String> {
+    mark_download_dir_configured_at(&settings_path(), dir)
+}
+
+/// 首次下载前目录状态：当前生效目录 + 是否需要弹首次提示。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadDirState {
+    pub download_dir: String,
+    pub needs_prompt: bool,
+}
+
+#[tauri::command]
+pub fn get_download_dir_state() -> DownloadDirState {
+    DownloadDirState {
+        download_dir: get_default_save_dir(),
+        needs_prompt: needs_download_dir_prompt_at(&settings_path()),
     }
-    let p = settings_path();
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let obj = serde_json::json!({ "download_dir": dir });
-    let s = serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?;
-    fs::write(&p, s).map_err(|e| e.to_string())
+}
+
+/// 首次下载提示确认：保存用户选择的目录（None = 使用默认目录）并标记已提示，之后不再弹。
+#[tauri::command]
+pub fn confirm_download_dir(dir: Option<String>) -> Result<DownloadDirState, String> {
+    let chosen = dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| d.to_string())
+        .unwrap_or_else(get_default_save_dir);
+    mark_download_dir_configured(&chosen)?;
+    Ok(DownloadDirState {
+        download_dir: chosen,
+        needs_prompt: false,
+    })
 }
 
 fn get_default_save_dir() -> String {
@@ -204,8 +281,6 @@ pub struct DownloadSettings {
     pub max_threads: u32,
     pub max_concurrent: u32,
     pub download_dir: String,
-    pub auto_start: bool,
-    pub auto_open_file: bool,
     pub auto_open_folder: bool,
     pub notifications: bool,
     pub speed_limit_kb: u64,
@@ -217,8 +292,6 @@ impl Default for DownloadSettings {
             max_threads: 16,
             max_concurrent: 3,
             download_dir: get_default_save_dir(),
-            auto_start: true,
-            auto_open_file: false,
             auto_open_folder: true,
             notifications: true,
             speed_limit_kb: 0,
@@ -243,7 +316,8 @@ pub async fn update_download_settings(
     ).await;
     // 修复：持久化首选下载目录，使浏览器扩展/桥接路径也使用用户配置目录
     // （此前该字段被忽略，导致扩展触发的下载落到系统默认 Downloads）。
-    if let Err(e) = save_download_dir(&settings.download_dir) {
+    // 用户在设置里保存过目录，视为已完成首次提示，之后不再弹首次选择目录对话框。
+    if let Err(e) = mark_download_dir_configured(&settings.download_dir) {
         tracing::warn!("保存下载目录失败: {}", e);
     }
     tracing::info!("Updated download settings: {:?}", settings);
@@ -476,4 +550,111 @@ pub async fn bt_resume(id: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn bt_remove(id: String) -> Result<(), String> {
     crate::torrent::remove_task(&id).await
+}
+
+// ===========================================================================
+// 单元测试：settings.json 持久化与首次提示判定
+// ===========================================================================
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_settings_path() -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "lele_settings_test_{}_{}.json",
+            std::process::id(),
+            n
+        ))
+    }
+
+    struct TempFile(PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn no_settings_file_needs_prompt() {
+        let p = temp_settings_path();
+        let _g = TempFile(p.clone());
+        assert!(needs_download_dir_prompt_at(&p));
+    }
+
+    #[test]
+    fn existing_download_dir_skips_prompt() {
+        // 老版本用户：settings.json 里已有 download_dir（没有 dir_prompted）也不该再提示
+        let p = temp_settings_path();
+        let _g = TempFile(p.clone());
+        save_download_dir_at(&p, "D:/Downloads").unwrap();
+        assert!(!needs_download_dir_prompt_at(&p));
+        assert_eq!(
+            read_settings_at(&p).get("download_dir").and_then(|v| v.as_str()),
+            Some("D:/Downloads")
+        );
+    }
+
+    #[test]
+    fn dir_prompted_flag_skips_prompt_without_dir() {
+        let p = temp_settings_path();
+        let _g = TempFile(p.clone());
+        write_settings_at(&p, &serde_json::json!({ "dir_prompted": true })).unwrap();
+        assert!(!needs_download_dir_prompt_at(&p));
+    }
+
+    #[test]
+    fn save_download_dir_preserves_other_fields() {
+        let p = temp_settings_path();
+        let _g = TempFile(p.clone());
+        write_settings_at(
+            &p,
+            &serde_json::json!({ "dir_prompted": true, "keep_me": 42 }),
+        )
+        .unwrap();
+        save_download_dir_at(&p, "E:/Files").unwrap();
+        let v = read_settings_at(&p);
+        assert_eq!(v.get("download_dir").and_then(|x| x.as_str()), Some("E:/Files"));
+        assert_eq!(v.get("dir_prompted").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(v.get("keep_me").and_then(|x| x.as_i64()), Some(42));
+    }
+
+    #[test]
+    fn mark_download_dir_configured_sets_flag_and_dir() {
+        let p = temp_settings_path();
+        let _g = TempFile(p.clone());
+        mark_download_dir_configured_at(&p, "F:/MyDownloads").unwrap();
+        let v = read_settings_at(&p);
+        assert_eq!(v.get("download_dir").and_then(|x| x.as_str()), Some("F:/MyDownloads"));
+        assert_eq!(v.get("dir_prompted").and_then(|x| x.as_bool()), Some(true));
+        assert!(!needs_download_dir_prompt_at(&p));
+    }
+
+    #[test]
+    fn corrupt_settings_falls_back_to_empty() {
+        let p = temp_settings_path();
+        let _g = TempFile(p.clone());
+        fs::write(&p, "{not valid json").unwrap();
+        assert!(needs_download_dir_prompt_at(&p));
+        assert_eq!(read_settings_at(&p), serde_json::json!({}));
+        // 损坏文件仍可被覆盖修复
+        save_download_dir_at(&p, "G:/Downloads").unwrap();
+        assert_eq!(
+            read_settings_at(&p).get("download_dir").and_then(|x| x.as_str()),
+            Some("G:/Downloads")
+        );
+    }
+
+    #[test]
+    fn blank_dir_is_not_persisted() {
+        let p = temp_settings_path();
+        let _g = TempFile(p.clone());
+        save_download_dir_at(&p, "   ").unwrap();
+        assert!(!p.exists());
+        assert!(needs_download_dir_prompt_at(&p));
+    }
 }

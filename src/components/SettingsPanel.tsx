@@ -14,8 +14,6 @@ interface Settings {
   maxConcurrent: number
   speedLimit: number
   enableSpeedLimit: boolean
-  autoStart: boolean
-  autoOpenFile: boolean
   autoOpenFolder: boolean
   notifications: boolean
   downloadPath: string
@@ -27,8 +25,6 @@ export function SettingsPanel({ isOpen, onClose, onSave }: SettingsPanelProps) {
     maxConcurrent: 3,
     speedLimit: 0,
     enableSpeedLimit: false,
-    autoStart: true,
-    autoOpenFile: false,
     autoOpenFolder: true,
     notifications: true,
     downloadPath: '',
@@ -125,8 +121,6 @@ export function SettingsPanel({ isOpen, onClose, onSave }: SettingsPanelProps) {
           maxThreads: settings.maxThreads,
           maxConcurrent: settings.maxConcurrent,
           downloadDir: settings.downloadPath,
-          autoStart: settings.autoStart,
-          autoOpenFile: settings.autoOpenFile,
           autoOpenFolder: settings.autoOpenFolder,
           notifications: settings.notifications,
           speedLimitKb: settings.enableSpeedLimit ? settings.speedLimit : 0,
@@ -199,15 +193,7 @@ export function SettingsPanel({ isOpen, onClose, onSave }: SettingsPanelProps) {
                 </div>
               </div>
 
-              <SettingItem title="下载前询问保存位置" description="每次下载时都弹出保存对话框">
-                <Toggle checked={!settings.autoStart} onChange={(c) => setSettings({...settings, autoStart: !c})} />
-              </SettingItem>
-
-              <SettingItem title="下载完成后打开文件" description="下载完成后自动打开下载的文件">
-                <Toggle checked={settings.autoOpenFile} onChange={(c) => setSettings({...settings, autoOpenFile: c})} />
-              </SettingItem>
-
-              <SettingItem title="下载完成后打开文件夹" description="下载完成后自动打开所在文件夹">
+              <SettingItem title="下载完成后打开下载目录" description="下载完成后自动在资源管理器中打开文件所在文件夹">
                 <Toggle checked={settings.autoOpenFolder} onChange={(c) => setSettings({...settings, autoOpenFolder: c})} />
               </SettingItem>
 

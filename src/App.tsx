@@ -2,12 +2,13 @@
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { X, Play, Pause, Trash2 } from 'lucide-react'
-import { Header, DownloadForm, DownloadItem, StatusBar, EmptyState, SettingsPanel, NetdiskPanel, BtFileSelectPanel } from './components'
+import { Header, DownloadForm, DownloadItem, StatusBar, EmptyState, SettingsPanel, NetdiskPanel, BtFileSelectPanel, SaveDirPrompt } from './components'
 import type { DownloadTask, BtTask, BtFileList } from './types'
 import { formatBytes, formatSpeed } from './lib/format'
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification'
 import { checkForUpdate, downloadAndInstallUpdate, getUpdate } from './lib/updater'
 import { parentDirOf } from './lib/path'
+import { parseStoredSettings, shouldAutoOpenFolder, shouldNotify } from './lib/settings'
 
 // 本次会话中已自动打开过的目录：批量下载时避免每完成一个就弹一个 Explorer 窗口
 // （2026-12-08 用户实测：7 个文件弹了 7 个窗口，日志连续 7 次 Explorer launched）。
@@ -24,6 +25,7 @@ function App() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [filterStatus, setFilterStatus] = useState<'all' | 'downloading' | 'completed' | 'failed'>('all')
   const [downloadDir, setDownloadDir] = useState('')
+  const [dirPrompt, setDirPrompt] = useState<{ defaultDir: string; resolve: (dir: string | null) => void } | null>(null)
   const [activeTab, setActiveTab] = useState<'downloads' | 'netdisk'>('downloads')
   // 从「下载列表」粘贴 Hightail 分享链接时，自动切到网盘解析并预填该链接
   // （分享页本身是 SPA HTML，直接下载只会得到一个无用的 html 文件）。
@@ -34,11 +36,25 @@ function App() {
   // 镜像最新任务列表，供事件回调在无闭包陷阱的情况下读取（避免把副作用写进 setState 更新函数）
   const tasksRef = useRef<DownloadTask[]>([])
   useEffect(() => { tasksRef.current = tasks }, [tasks])
+  // 首次提示标记的同步镜像：批量添加循环里连续调用 addDownload 时，state 尚未重渲染，
+  // 必须用 ref 才能保证「第一次确认后，同一批后续链接不再重复弹窗」。
+  const needsDirPromptRef = useRef(false)
 
   useEffect(() => {
-    const saved = localStorage.getItem('download_dir')
-    if (saved) setDownloadDir(saved)
-    else invoke<string>('get_default_download_dir').then(dir => { setDownloadDir(dir); localStorage.setItem('download_dir', dir) }).catch(console.error)
+    // 以后端 settings.json 为准（设置面板保存、首次提示确认都会写这里），失败再回退 localStorage
+    invoke<{ downloadDir: string; needsPrompt: boolean }>('get_download_dir_state')
+      .then(state => {
+        if (state.downloadDir) {
+          setDownloadDir(state.downloadDir)
+          localStorage.setItem('download_dir', state.downloadDir)
+        }
+        needsDirPromptRef.current = state.needsPrompt
+      })
+      .catch((e) => {
+        console.error('读取下载目录状态失败:', e)
+        const saved = localStorage.getItem('download_dir')
+        if (saved) setDownloadDir(saved)
+      })
   }, [])
 
   useEffect(() => {
@@ -53,8 +69,8 @@ function App() {
       // 否则用当前时刻（RFC3339，与后端格式一致）兜底，保证本次会话内完成项也能显示时间。
       setTasks(prev => prev.map(task => task.id === id ? { ...task, status: 'completed', progress: 100, completed_at: task.completed_at || new Date().toISOString() } : task))
       if (!completedTask) return
-      const settings = JSON.parse(localStorage.getItem('settings') || '{}')
-      if (settings.autoOpenFolder) {
+      const settings = parseStoredSettings(localStorage.getItem('settings'))
+      if (shouldAutoOpenFolder(settings)) {
         // 按**父目录**去重：同一目录在一批任务里只自动打开一次。
         // 键必须是父目录而不是 save_path 全路径，否则同目录下不同文件仍会各弹一次。
         try {
@@ -80,7 +96,7 @@ function App() {
           }
         } catch (e) { console.error('自动打开文件夹失败:', e) }
       }
-      if (settings.notifications) { try { let hasPermission = await isPermissionGranted(); if (!hasPermission) { const permission = await requestPermission(); hasPermission = permission === 'granted' }; if (hasPermission) sendNotification({ title: '下载完成', body: completedTask.filename }) } catch (e) { console.error('发送通知失败:', e) } }
+      if (shouldNotify(settings)) { try { let hasPermission = await isPermissionGranted(); if (!hasPermission) { const permission = await requestPermission(); hasPermission = permission === 'granted' }; if (hasPermission) sendNotification({ title: '下载完成', body: completedTask.filename }) } catch (e) { console.error('发送通知失败:', e) } }
     })
     const unlistenFailed = listen<[string, string]>('download-failed', (event) => { const [id, error] = event.payload; setTasks(prev => prev.map(task => task.id === id ? { ...task, status: 'failed', error } : task)) })
     // 任务被创建（来自 UI 添加 或 浏览器扩展下发）时刷新列表。
@@ -135,16 +151,70 @@ function App() {
     ])
   }
 
+  // 首次下载前弹出保存位置确认；返回用户确认的目录，取消返回 null（本次不下载，下次仍会提示）
+  function promptSaveDir(): Promise<string | null> {
+    return new Promise((resolve) => {
+      if (downloadDir) {
+        setDirPrompt({ defaultDir: downloadDir, resolve })
+        return
+      }
+      // 极端情况：目录状态尚未加载完成就点了下载，先向后端取一次默认目录
+      invoke<string>('get_default_download_dir')
+        .then((dir) => setDirPrompt({ defaultDir: dir || '', resolve }))
+        .catch(() => setDirPrompt({ defaultDir: '', resolve }))
+    })
+  }
+
+  async function handleDirPromptConfirm(chosen: string) {
+    const pending = dirPrompt
+    setDirPrompt(null)
+    let finalDir = chosen
+    try {
+      const st = await invoke<{ downloadDir: string; needsPrompt: boolean }>('confirm_download_dir', { dir: chosen })
+      if (st.downloadDir) {
+        finalDir = st.downloadDir
+        setDownloadDir(st.downloadDir)
+        localStorage.setItem('download_dir', st.downloadDir)
+      }
+    } catch (e) {
+      console.error('保存下载目录失败:', e)
+      if (finalDir) {
+        setDownloadDir(finalDir)
+        localStorage.setItem('download_dir', finalDir)
+      }
+    }
+    needsDirPromptRef.current = false
+    pending?.resolve(finalDir || downloadDir || null)
+  }
+
+  function handleDirPromptCancel() {
+    const pending = dirPrompt
+    setDirPrompt(null)
+    pending?.resolve(null)
+  }
+
+  // 供网盘解析面板在「加入下载」前复用同一套首次提示；返回 null 表示用户取消
+  async function ensureSaveDir(): Promise<string | null> {
+    if (needsDirPromptRef.current) return promptSaveDir()
+    return downloadDir || ''
+  }
+
   async function addDownload(url: string, saveDir?: string) {
     setIsAdding(true)
     try {
-      const dir = saveDir || downloadDir || undefined
       if (isHightailShare(url)) {
         // Hightail 分享页不能直接下载：切到网盘解析标签并预填，由扩展解析出真实直链。
         setNetdiskInitialUrl(url.trim())
         setActiveTab('netdisk')
         setIsAdding(false)
         return
+      }
+      let dir = saveDir || downloadDir || undefined
+      // 安装后首次下载：先确认保存位置；确认后写入 settings.json，之后不再提示
+      if (!saveDir && needsDirPromptRef.current) {
+        const chosen = await promptSaveDir()
+        if (!chosen) { setIsAdding(false); return }
+        dir = chosen
       }
       if (isBtSource(url)) {
         // 磁力 / torrent → 强制先取种子内文件清单供勾选，确认后只下勾选项
@@ -233,7 +303,15 @@ function App() {
   async function handleBtPause(id: string) { try { await invoke('bt_pause', { id }); loadBtTasks() } catch (err) { console.error('Failed to pause BT:', err) } }
   async function handleBtResume(id: string) { try { await invoke('bt_resume', { id }); loadBtTasks() } catch (err) { console.error('Failed to resume BT:', err) } }
   async function handleBtRemove(id: string) { try { await invoke('bt_remove', { id }); loadBtTasks() } catch (err) { console.error('Failed to remove BT:', err) } }
-  function handleSaveSettings(settings: { downloadPath: string }) { const dir = settings.downloadPath; if (dir) { setDownloadDir(dir); localStorage.setItem('download_dir', dir) } }
+  function handleSaveSettings(settings: { downloadPath: string }) {
+    const dir = settings.downloadPath
+    if (dir) {
+      setDownloadDir(dir)
+      localStorage.setItem('download_dir', dir)
+      // 在设置里保存过目录即视为已完成首次配置，不再弹首次提示
+      needsDirPromptRef.current = false
+    }
+  }
   async function handlePause(task: DownloadTask) { try { await invoke('pause_download', { id: task.id }); setTasks(prev => prev.map(t => t.id === task.id ? { ...t, status: 'paused' } : t)) } catch (err) { console.error('Failed to pause:', err) } }
   async function handleResume(task: DownloadTask) { try { await invoke('resume_download', { id: task.id }); setTasks(prev => prev.map(t => t.id === task.id ? { ...t, status: 'downloading' } : t)) } catch (err) { console.error('Failed to resume:', err) } }
   async function handleCancel(task: DownloadTask) { try { await invoke('cancel_download', { id: task.id }); setTasks(prev => prev.map(t => t.id === task.id ? { ...t, status: 'failed', error: 'Cancelled by user' } : t)) } catch (err) { console.error('Failed to cancel:', err) } }
@@ -310,7 +388,7 @@ function App() {
       </main>
       <StatusBar totalTasks={tasks.length} downloadingCount={downloadingCount} onClearCompleted={handleClearCompleted} hasCompleted={hasCompleted} />
       </>)}
-      {activeTab === 'netdisk' && <NetdiskPanel initialUrl={netdiskInitialUrl} />}
+      {activeTab === 'netdisk' && <NetdiskPanel initialUrl={netdiskInitialUrl} ensureSaveDir={ensureSaveDir} />}
       {btPending && (
         <BtFileSelectPanel
           list={btPending.list}
@@ -319,6 +397,13 @@ function App() {
         />
       )}
       <SettingsPanel isOpen={showSettings} onClose={() => setShowSettings(false)} onSave={handleSaveSettings} />
+      {dirPrompt && (
+        <SaveDirPrompt
+          defaultDir={dirPrompt.defaultDir}
+          onConfirm={handleDirPromptConfirm}
+          onCancel={handleDirPromptCancel}
+        />
+      )}
     </div>
   )
 }

@@ -134,6 +134,7 @@ fn main() {
             commands::get_download, commands::clear_completed,
             commands::get_download_settings, commands::update_download_settings,
             commands::get_default_download_dir, commands::select_download_dir,
+            commands::get_download_dir_state, commands::confirm_download_dir,
             commands::open_devtools, commands::open_folder,
             commands::open_extension_folder,
             commands::bt_add_torrent, commands::bt_list_tasks,

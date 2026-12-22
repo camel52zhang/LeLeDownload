@@ -86,7 +86,13 @@ function extractPwdFromUrl(rawUrl: string): { cleanUrl: string; pwd: string | nu
   return { cleanUrl: clean, pwd }
 }
 
-export function NetdiskPanel({ initialUrl }: { initialUrl?: string } = {}) {
+interface NetdiskPanelProps {
+  initialUrl?: string
+  // 首次下载前确认保存位置（由 App 注入）；返回 null 表示用户取消本次加入下载
+  ensureSaveDir?: () => Promise<string | null>
+}
+
+export function NetdiskPanel({ initialUrl, ensureSaveDir }: NetdiskPanelProps = {}) {
   const [url, setUrl] = useState(initialUrl || '')
   const [pwd, setPwd] = useState('')
   const [platform, setPlatform] = useState('自动')
@@ -178,9 +184,15 @@ export function NetdiskPanel({ initialUrl }: { initialUrl?: string } = {}) {
 
   async function addFile(f: NetdiskFile) {
     try {
+      let saveDir: string | undefined = undefined
+      if (ensureSaveDir) {
+        const chosen = await ensureSaveDir()
+        if (chosen === null) return
+        saveDir = chosen || undefined
+      }
       await invoke('create_download', {
         url: f.url,
-        saveDir: undefined,
+        saveDir,
         headers: f.headers || null,
         filename: f.name,
       })
