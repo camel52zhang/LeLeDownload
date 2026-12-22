@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "node scripts/set-version.mjs && tauri build && node scripts/post-build.mjs",
+    "tauri:build": "node scripts/build-installer.mjs",
+    "build:win": "node scripts/build-installer.mjs",
     "tauri:start": "tauri start",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
