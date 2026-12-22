@@ -22,11 +22,14 @@
 - 📦 **同名文件自动重命名**：下载不同文件但文件名相同时全部保留，自动编号
   （如 `ACM.jpg` → `ACM_001.jpg` → `ACM_002.jpg`）
 - ⏱️ **完成时间显示**：「已完成」列表项右侧显示该任务的完成时间
-- 🌐 **间接 / 会话绑定链接解析**：支持 WeTransfer、`we.tl`、Google Drive 等分享链接的
+- 🌐 **间接 / 会话绑定链接解析**：支持 WeTransfer、Hightail、`we.tl`、Google Drive 等分享链接的
   解析接管（含 Referer / Cookie / UA 透传，修复被拒问题）
 - ☁️ **国内网盘直链解析**：粘贴分享链接 + 提取码，自动解析出真实下载地址交给多线程引擎
-  （支持百度网盘 / 阿里云盘 / 夸克网盘 / 123 云盘 / 天翼云盘，详见第四节）
-- 📁 **可配置下载目录**：默认下载目录可设置并持久化到 `settings.json`
+  （支持百度网盘 / 阿里云盘 / 夸克网盘 / 123 云盘 / 天翼云盘 / 迅雷云盘，
+  以及 WeTransfer / Hightail 公开分享，详见第四节）
+- 🧲 **BT / 磁力下载**：支持 `magnet:` 与 `.torrent`，添加前先取文件清单供勾选，只下需要的文件
+- 📁 **可配置下载目录**：安装后首次下载时提示选择保存位置（确认一次后不再提示）；之后可在设置中随时修改并持久化到 `settings.json`
+- 📂 **下载完成后打开下载目录**：可开关（默认开启），自动在资源管理器中打开文件所在文件夹
 - 🔄 **内置自动更新**：新版本发布后 App 内提示并一键更新
 
 ---
@@ -116,6 +119,9 @@ extension/
 | 夸克网盘 | 需登录 `pan.quark.cn` | 直链校验 Referer + 登录态 |
 | 123 云盘 | 公开分享免登录 | 带密分享填提取码即可 |
 | 天翼云盘 | 需配置第三方解析 API Key | 官方接口签名复杂，暂走第三方兜底 |
+| 迅雷云盘 | 需登录 `pan.xunlei.com` | 由扩展在页面上下文取直链 |
+| WeTransfer | 公开分享免登录 | 走官方解析拿 CDN 真链与真文件名；网页点下载也可自动接管 |
+| Hightail | 公开分享免登录 | 支持网盘解析面板与网页点 DOWNLOAD 自动接管（按 versionId 匹配真名） |
 
 > 腾讯微云无公开接口、风险较高，本版本暂不支持。
 
@@ -186,12 +192,20 @@ chrome.storage.local.set({ tianyi_api_key: '你的apikey' })
 # 安装前端依赖
 npm install
 
-# 构建并打包 Windows 安装包（nsis）
+# 构建并打包 Windows 安装包（nsis）—— 内部走 scripts/build-installer.mjs
 npm run tauri:build
+
+# 同一天第 2 次及以后出包：显式给当日序号
+node scripts/build-installer.mjs --seq 2
 ```
+
+> `build-installer.mjs` 会自动补齐 GNU 工具链 env、清空 `NODE_OPTIONS`、用隐藏控制台
+> 启动整个构建链（避免在无控制台宿主里弹出大量终端窗口）、并在签名缺失退出码 1 后
+> 仍补跑 `post-build.mjs` 完成重命名。
 
 构建产物：
 - 安装包：`src-tauri/target/release/bundle/nsis/LeLeDownload_vYY.MM.DD_x64-setup.exe`
+  （同日第 N 次为 `LeLeDownload_vYY.MM.DDNN_x64-setup.exe`）
 - 独立可执行文件（不打包）：`src-tauri/target/release/lele_download.exe` + 同目录 `WebView2Loader.dll`
 
 > ⚠️ **发布签名**：`npm run tauri:build` 会生成自动更新所需的 `.sig` 工件，
@@ -208,27 +222,36 @@ npm run tauri:dev
 
 ## 六、版本说明
 
-版本号采用 `YY.MM.DD` 方案：
-- **内部语义版本**（自动更新比对用）：`26.8.11`（去前导零，合法 semver）
-- **界面显示 / 安装包名**：`v26.08.11`（带前导零）
+版本号分「显示版本」与「语义版本」两套（2026-12-02 起）：
 
-每次正式发布流程：
+| 当日第 N 次 | 显示版本 / 安装包名 | 语义版本（updater 比对用） |
+|---|---|---|
+| 1（首包） | `v26.12.22` | `26.12.2201` |
+| 2 | `v26.12.2202` | `26.12.2202` |
+| 3 | `v26.12.2203` | `26.12.2203` |
+
+- 显示版本：`YY.MM.DD`，同日第 2 次起追加两位序号；安装包名与 git tag 均使用它。
+- 语义版本：`YY.M.(DD*100+N)`（无前导零的合法 semver），由 `scripts/set-version.mjs`
+  一次写入 `src/version.ts` / `package.json` / `src-tauri/tauri.conf.json` /
+  `Cargo.toml` / `Cargo.lock` 五处。
+- 显示版本单一事实源为 `src/version.ts` 的 `APP_VERSION`。
+
+正式发布流程：
 ```bash
-# 构建 → 提交 → 打 tag → 推送（推送触发 GitHub Actions 自动构建 + 签名 + 生成 latest.json）
-npm run tauri:build
-git commit -am "release: v26.08.11"
-git tag v26.8.11
-git push -u origin main
-git push origin v26.8.11
-
-# 每次修改后操作
-git add -A
-git commit -m "写修改内容，例如：fix(ext): 磁力超链接右键经 content-script 兜底拿 href + iframe 注入 (r24d)"
-git tag v26.08.21
-git push -u origin main
-git push origin v26.08.21
-
+# 1) 写入版本戳（当日首包可不传 --seq）
+node scripts/set-version.mjs            # 或 node scripts/set-version.mjs --seq 2
+# 2) 提交源码 + 版本戳
+git add -A && git commit -m "chore(release): v26.12.22"
+# 3) 打 tag 并推送（由你本地执行）
+git tag v26.12.22
+git push origin main
+git push origin v26.12.22
 ```
+推送 tag 后 GitHub Actions 会自动构建、签名、生成 `latest.json`、发布 GitHub Release，
+并同步资产到 AtomGit Release（详见 [`docs/atomgit-release.md`](docs/atomgit-release.md)）。
+
+> 注意：同一版本当天再次构建/分发前需 `node scripts/set-version.mjs --seq N`，否则会被
+> `post-build.mjs` 的防覆盖护栏拒绝；`git push --tags` 禁用，只推当前版本 tag。
 
 ---
 

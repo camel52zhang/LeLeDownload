@@ -28,6 +28,10 @@ AtomGit 官方托管 Runner 只有 Ubuntu / EulerOS，自托管也仅支持 Ubun
 
 `publish-atomgit.mjs` 只从环境变量或标准输入读取 token，**不接受命令行参数**，也不会把 token 写入 argv、日志或 `GITHUB_ENV`。可用 `--token-stdin` 从 stdin 传入。
 
+> ⚠️ **令牌值只显示一次**：AtomGit 在「访问令牌（经典）」创建成功时会弹出令牌值，**关闭后列表页只显示名称与权限、永远不再回显 value**。当时没复制就只能删除该令牌重新创建。
+>
+> 当前 AtomGit UI 把权限展示为标签（用户 / 组织 / 仓库 / 项目 / PR / Issue … 的「读写」），保持仓库与用户相关权限为**读写**即可满足同步所需的 `api` / `read_user` / `read_repository` / `write_repository`。
+
 ## 三、如何触发
 
 1. **推 tag（推荐）**：本地先按发版铁律写入版本戳并 commit（见 `release.yml` 顶部注释），然后
@@ -44,6 +48,15 @@ AtomGit 官方托管 Runner 只有 Ubuntu / EulerOS，自托管也仅支持 Ubun
 同步是**幂等**的：分步失败可能留下不完整的 Release（例如只上传了 exe 没上传 sig），但修复后**重跑同一 workflow / 同一命令即可补齐**——脚本会按名字找到同名旧附件，先 `DELETE /releases/<tag>/attach_files/<id>` 再重新上传，不会重复创建 Release。
 
 失败日志会打印：失败步骤与 HTTP 状态、已完成步骤、缺失文件清单、重跑提示。
+
+### 常见失败对照
+
+| 日志 | 原因 | 处理 |
+| --- | --- | --- |
+| `ATOMGIT_REQUIRED=1 但缺少 ATOMGIT_TOKEN` | GitHub 仓库没有配 `ATOMGIT_TOKEN` Secret，或 Secret 名字拼错/放在了 Environment secrets | 到 Settings → Secrets and variables → **Actions → Repository secrets** 新建名为 `ATOMGIT_TOKEN` 的 Secret；此时 Build 与 GitHub Release 都已成功，只是 Sync 步骤红，补配后 Re-run failed jobs 即可 |
+| `403` + scope 清单 | PAT 权限不足 | 重新生成令牌并给足仓库/用户写权限 |
+| `401` | 令牌无效/已过期 | 重新生成 PAT，更新 Secret 后重跑 |
+| `429` | AtomGit API 限流 | 稍后重跑（幂等，不会重复建 Release） |
 
 注意：AtomGit 上同名附件直接 PUT 覆盖**无效**（接口返回成功但下载仍是旧字节），所以删除旧附件是必需步骤，不能省略。
 
