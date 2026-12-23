@@ -38,7 +38,12 @@ AtomGit 官方托管 Runner 只有 Ubuntu / EulerOS，自托管也仅支持 Ubun
    ```bash
    git tag v26.12.1402
    git push origin v26.12.1402
+   # 可选：把源码与 tag 镜像到 AtomGit 仓库（不影响资产同步；资产仍由 GitHub Actions 调 API 同步）
+   git push atomgit main
+   git push atomgit v26.12.1402
    ```
+   注意：AtomGit 仓库没有 Windows Runner，推送到 AtomGit **不会**在 AtomGit 侧触发构建；
+   Release 里的 exe / sig / latest.json 始终来自 GitHub Actions 的同步步骤。
 2. **workflow_dispatch**：在 GitHub Actions 页面手动触发 Release workflow。注意手动触发时 `GITHUB_REF_NAME` 是分支名，`gen-latest-json.mjs` 会跳过 tag/display 一致性校验，并用 `v<display>` 作为 tag。
 
 流程顺序：构建 → `post-build.mjs` 重命名 → `gen-latest-json.mjs --atomgit-repo ...` 生成两份 latest.json → 上传 GitHub Release → 同步 AtomGit Release。两个文件共享同一 tag；AtomGit 版只有 `url` 不同，`version` / `signature` / `pub_date` 完全一致。

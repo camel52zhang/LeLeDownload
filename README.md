@@ -255,9 +255,15 @@ git add -A && git commit -m "chore(release): v26.12.22"
 git tag v26.12.22
 git push origin main
 git push origin v26.12.22
+
+git push atomgit main
+git push atomgit v26.12.22
 ```
 推送 tag 后 GitHub Actions 会自动构建、签名、生成 `latest.json`、发布 GitHub Release，
 并同步资产到 AtomGit Release（详见 [`docs/atomgit-release.md`](docs/atomgit-release.md)）。
+`git push atomgit main` / `git push atomgit <tag>` 用于把源码与 tag 镜像到 AtomGit 仓库
+（需本机已配置 `atomgit` remote 与凭据）；AtomGit 的 Release 二进制资产仍由 GitHub Actions
+构建后通过 API 同步，AtomGit 侧不会自行构建。
 
 > 注意：同一版本当天再次构建/分发前需 `node scripts/set-version.mjs --seq N`，否则会被
 > `post-build.mjs` 的防覆盖护栏拒绝；`git push --tags` 禁用，只推当前版本 tag。
