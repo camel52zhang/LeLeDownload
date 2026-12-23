@@ -2599,7 +2599,7 @@ dependencies = [
 
 [[package]]
 name = "lele_download"
-version = "26.12.2303"
+version = "26.12.2304"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
