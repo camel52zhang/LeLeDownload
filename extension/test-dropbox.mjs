@@ -23,9 +23,9 @@ const FN_NAMES = [
   'parseDropboxFilename',
   'dropboxNameFromUrl',
   'parseDropboxSize',
-  'normalizeDropboxRelay',
-  'getDropboxRelay',
-  'wrapDropboxRelay',
+  'normalizeRelayBase',
+  'getRelayBase',
+  'wrapRelayUrl',
   'probeDropboxMeta',
   'resolveDropbox',
   'isDropboxDownloadUrl',
@@ -82,7 +82,7 @@ function extractFunction(src, name) {
 
 function loadRealImpl() {
   const parts = [];
-  for (const c of ['DROPBOX_SHARE_PATH_RE', 'DROPBOX_RELAY_KEY']) {
+  for (const c of ['DROPBOX_SHARE_PATH_RE', 'RELAY_BASE_KEY', 'LEGACY_DROPBOX_RELAY_KEY']) {
     const i = BG.indexOf('const ' + c + ' =');
     if (i < 0) throw new Error('background.js 中找不到常量：' + c);
     const e = BG.indexOf('\n', i);
@@ -439,36 +439,54 @@ function setChromeStorage(values) {
   setChrome({
     storage: {
       local: {
-        get: async (key) => (values && Object.prototype.hasOwnProperty.call(values, key) ? { [key]: values[key] } : {}),
+        get: async (key) => {
+          const keys = Array.isArray(key) ? key : [key];
+          const out = {};
+          for (const k of keys) {
+            if (values && Object.prototype.hasOwnProperty.call(values, k)) out[k] = values[k];
+          }
+          return out;
+        },
       },
     },
   });
 }
 
-test('normalizeDropboxRelay 只接受 https（或本机 http），拒绝非法值', () => {
-  assert.equal(IMPL.normalizeDropboxRelay('https://relay.example.com/'), 'https://relay.example.com/');
-  assert.equal(IMPL.normalizeDropboxRelay(' https://relay.example.com/?token=abc '), 'https://relay.example.com/?token=abc');
-  assert.equal(IMPL.normalizeDropboxRelay('http://127.0.0.1:8787/'), 'http://127.0.0.1:8787/');
-  assert.equal(IMPL.normalizeDropboxRelay('http://relay.example.com/'), '', '公网必须 https，防止明文');
-  assert.equal(IMPL.normalizeDropboxRelay(''), '');
-  assert.equal(IMPL.normalizeDropboxRelay('not a url'), '');
-  assert.equal(IMPL.normalizeDropboxRelay(null), '');
+test('normalizeRelayBase 只接受 https（或本机 http），拒绝非法值', () => {
+  assert.equal(IMPL.normalizeRelayBase('https://relay.example.com/'), 'https://relay.example.com/');
+  assert.equal(IMPL.normalizeRelayBase(' https://relay.example.com/?token=abc '), 'https://relay.example.com/?token=abc');
+  assert.equal(IMPL.normalizeRelayBase('http://127.0.0.1:8787/'), 'http://127.0.0.1:8787/');
+  assert.equal(IMPL.normalizeRelayBase('http://relay.example.com/'), '', '公网必须 https，防止明文');
+  assert.equal(IMPL.normalizeRelayBase(''), '');
+  assert.equal(IMPL.normalizeRelayBase('not a url'), '');
+  assert.equal(IMPL.normalizeRelayBase(null), '');
 });
 
-test('wrapDropboxRelay 编码原地址为 url 参数，并保留 relay 自带 token 参数', () => {
-  const w = IMPL.wrapDropboxRelay(REAL_DIRECT, RELAY);
+test('wrapRelayUrl 编码原地址为 url 参数，并保留 relay 自带 token 参数', () => {
+  const w = IMPL.wrapRelayUrl(REAL_DIRECT, RELAY);
   const u = new URL(w);
   assert.equal(u.origin + u.pathname, 'https://relay.example.com/');
   assert.equal(u.searchParams.get('url'), REAL_DIRECT, '原始地址必须完整编码进 url 参数');
-  const wt = IMPL.wrapDropboxRelay(REAL_DIRECT, 'https://relay.example.com/?token=secret');
+  const wt = IMPL.wrapRelayUrl(REAL_DIRECT, 'https://relay.example.com/?token=secret');
   const ut = new URL(wt);
   assert.equal(ut.searchParams.get('token'), 'secret');
   assert.equal(ut.searchParams.get('url'), REAL_DIRECT);
-  assert.equal(IMPL.wrapDropboxRelay(REAL_DIRECT, ''), REAL_DIRECT, '未配置中转时原样返回');
+  assert.equal(IMPL.wrapRelayUrl(REAL_DIRECT, ''), REAL_DIRECT, '未配置中转时原样返回');
+});
+
+test('getRelayBase 读取 relay_base，并兼容早期键名 dropbox_relay', async () => {
+  setChromeStorage({ relay_base: 'https://relay.example.com/' });
+  assert.equal(await IMPL.getRelayBase(), 'https://relay.example.com/');
+  setChromeStorage({ dropbox_relay: 'https://old.example.com/' });
+  assert.equal(await IMPL.getRelayBase(), 'https://old.example.com/');
+  setChromeStorage({ relay_base: 'https://new.example.com/', dropbox_relay: 'https://old.example.com/' });
+  assert.equal(await IMPL.getRelayBase(), 'https://new.example.com/', 'relay_base 优先');
+  setChrome(undefined);
+  assert.equal(await IMPL.getRelayBase(), '', '无 chrome/未配置时返回空');
 });
 
 test('resolveDropbox 配置中转后：探测与返回地址均走 relay（?url=dl=1），不带 Referer 头', async () => {
-  setChromeStorage({ dropbox_relay: RELAY });
+  setChromeStorage({ relay_base: RELAY });
   const calls = mockFetch((u) => {
     const pu = new URL(u);
     assert.equal(pu.origin + pu.pathname, 'https://relay.example.com/');
@@ -504,7 +522,7 @@ test('resolveDropbox 未配置中转：行为保持不变（直连 dl=1，带 Re
 });
 
 test('handleDropboxCapture 配置中转：分享页链路交给 App 的是 relay 地址', async () => {
-  setChromeStorage({ dropbox_relay: RELAY });
+  setChromeStorage({ relay_base: RELAY });
   mockFetch((u) => {
     const pu = new URL(u);
     assert.equal(pu.searchParams.get('url'), REAL_DIRECT);
@@ -520,7 +538,7 @@ test('handleDropboxCapture 配置中转：分享页链路交给 App 的是 relay
 });
 
 test('handleDropboxCapture 配置中转：CDN 回退探测与下发也包进 relay', async () => {
-  setChromeStorage({ dropbox_relay: RELAY });
+  setChromeStorage({ relay_base: RELAY });
   mockFetch((u, o) => {
     const pu = new URL(u);
     assert.equal(pu.origin + pu.pathname, 'https://relay.example.com/');
@@ -551,6 +569,7 @@ test('[实源] 源码关键契约防变异', () => {
   assert.ok(BG.includes('resolveDropbox(sharePage, \'\')'), 'Dropbox 接管应优先用分享页走 resolveDropbox');
   assert.ok(BG.includes('{ skipBrowserHeaders: true }'), 'CDN 回退不得下发浏览器头（避免 403）');
   assert.ok(BG.includes('referrerPolicy: \'no-referrer\''), 'CDN 探测不得带 Referer（避免 403）');
-  assert.ok(BG.includes("const DROPBOX_RELAY_KEY = 'dropbox_relay'"), '必须支持 dropbox_relay 中转配置');
+  assert.ok(BG.includes("const RELAY_BASE_KEY = 'relay_base'"), '必须支持 relay_base 中转配置');
+  assert.ok(BG.includes("const LEGACY_DROPBOX_RELAY_KEY = 'dropbox_relay'"), '必须兼容旧键名 dropbox_relay');
   assert.ok(BG.includes('u.searchParams.set(\'url\', String(url))'), '中转地址必须把原地址编码进 url 参数');
 });

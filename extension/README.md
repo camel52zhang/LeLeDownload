@@ -70,7 +70,7 @@ App 收到直链  ◀──POST /api/netdisk/resolve/result──  仅回传直�
 | 123 云盘 | 公开分享免登录 |
 | 天翼云盘 | 需配置第三方解析 API Key，见下 |
 | WeTransfer | 公开分享免登录（`we.tl` 短链 / `wetransfer.com/downloads/...`） |
-| Hightail | 公开分享免登录（`spaces.hightail.com/receive/<id>`） |
+| Hightail | 公开分享免登录（`spaces.hightail.com/receive/<id>`）；国内被阻断，可配 `relay_base` 走 Cloudflare Worker 中转（下载入口 302 到 S3 直连） |
 | Dropbox | 公开分享免登录（`dropbox.com/scl/fi|fo/...`、`/s/...`）；自动把 `dl=0` 改写为 `dl=1`；网页点下载自动接管（分享页取 `dl=1` 永久直链 + 真名） |
 
 ### 手动配置凭据
@@ -81,8 +81,8 @@ App 收到直链  ◀──POST /api/netdisk/resolve/result──  仅回传直�
 chrome.storage.local.set({ aliyun_refresh_token: '你的refresh_token' })
 chrome.storage.local.set({ tianyi_api_key: '你的52api.cn apikey' })
 
-// Dropbox 自建中转（可选，见 docs/dropbox-relay.md；配置后探测与下载都走中转，免 VPN）
-chrome.storage.local.set({ dropbox_relay: 'https://relay.你的域名.com/' })
+// Dropbox / Hightail 自建中转（可选，见 docs/cloudflare-relay.md；配置后解析与下载都走中转，免 VPN）
+chrome.storage.local.set({ relay_base: 'https://relay.你的域名.com/' })
 ```
 
 ### 轮询与休眠

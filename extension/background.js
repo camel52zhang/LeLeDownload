@@ -949,8 +949,8 @@ async function handleDropboxCapture(item) {
     }
     // resolveDropbox 探测失败时仍用改写后的 dl=1 直链（长期有效），名字用路径末段兜底
     try {
-      const relay = await getDropboxRelay();
-      const directUrl = wrapDropboxRelay(buildDropboxDirectUrl(sharePage), relay);
+      const relay = await getRelayBase();
+      const directUrl = wrapRelayUrl(buildDropboxDirectUrl(sharePage), relay);
       const name = dropboxNameFromUrl(sharePage) || undefined;
       return await handleGenericCapture(
         Object.assign({}, item, { url: directUrl }),
@@ -962,8 +962,8 @@ async function handleDropboxCapture(item) {
     }
   }
   // 回退：直接探测 CDN 临时链的 Content-Disposition 真名；无浏览器头下发（避免 Referer/浏览器 UA 触发 403）
-  const relay = await getDropboxRelay();
-  const targetUrl = wrapDropboxRelay(item.url, relay);
+  const relay = await getRelayBase();
+  const targetUrl = wrapRelayUrl(item.url, relay);
   const realName = await resolveDropboxDownloadName(targetUrl);
   if (realName) {
     console.log('[乐乐] Dropbox 接管：探测到真实文件名 ' + realName);
@@ -3523,7 +3523,7 @@ async function hightailShareIdFromSpaceId(spaceId) {
   if (!spaceId) return null;
   let sessionInfo;
   try {
-    sessionInfo = await fetchJson(HIGHTAIL_API + '/v1/auth/sessionInfo?cacheBuster=' + Date.now(), {
+    sessionInfo = await hightailFetchJson(HIGHTAIL_API + '/v1/auth/sessionInfo?cacheBuster=' + Date.now(), '', {
       headers: { 'User-Agent': HIGHTAIL_UA },
     }, 15000);
   } catch (e) {
@@ -3532,7 +3532,7 @@ async function hightailShareIdFromSpaceId(spaceId) {
   const sessionId = String((sessionInfo && sessionInfo.sessionId) || '');
   if (!sessionId) throw new Error('Hightail 建立会话失败：sessionInfo 未返回 sessionId');
   await ensureHightailAuthHeaders(sessionId);
-  const space = await fetchJson(HIGHTAIL_API + '/v1/spaces/' + encodeURIComponent(spaceId), {
+  const space = await hightailFetchJson(HIGHTAIL_API + '/v1/spaces/' + encodeURIComponent(spaceId), 'sessionId=' + sessionId, {
     headers: { 'User-Agent': HIGHTAIL_UA },
   }, 15000);
   const shareId = String((space && space.url) || '');
@@ -3582,7 +3582,7 @@ async function ensureHightailAuthHeaders(sessionId) {
 }
 
 // 拉单页文件列表；parentId 为空=顶层 untagged，非空=目录子项（v2 spacetags）
-async function fetchHightailChildren(spaceId, shareId, parentId, offset, limit) {
+async function fetchHightailChildren(spaceId, shareId, parentId, offset, limit, sessionId) {
   let url;
   if (parentId) {
     url = HIGHTAIL_API + '/v2/spacetags/files/' + encodeURIComponent(parentId)
@@ -3592,7 +3592,8 @@ async function fetchHightailChildren(spaceId, shareId, parentId, offset, limit) 
       + '?cacheBuster=' + Date.now() + '&depth=1&dir=ASC&limit=' + limit
       + '&offset=' + offset + '&sort=custom&spaceUrl=' + encodeURIComponent(shareId) + '&term=';
   }
-  const data = await fetchJson(url, { headers: { 'User-Agent': HIGHTAIL_UA } }, 20000);
+  const cookie = sessionId ? 'sessionId=' + sessionId : '';
+  const data = await hightailFetchJson(url, cookie, { headers: { 'User-Agent': HIGHTAIL_UA } }, 20000);
   const children = Array.isArray(data && data.children) ? data.children : [];
   return children;
 }
@@ -3605,7 +3606,7 @@ async function resolveHightail(url, pwd) {
   //    body.sessionId 用于 DNR 注入 + 回传 App 的 Cookie 头。
   let sessionInfo;
   try {
-    sessionInfo = await fetchJson(HIGHTAIL_API + '/v1/auth/sessionInfo?cacheBuster=' + Date.now(), {
+    sessionInfo = await hightailFetchJson(HIGHTAIL_API + '/v1/auth/sessionInfo?cacheBuster=' + Date.now(), '', {
       headers: { 'User-Agent': HIGHTAIL_UA },
     }, 15000);
   } catch (e) {
@@ -3616,7 +3617,7 @@ async function resolveHightail(url, pwd) {
   await ensureHightailAuthHeaders(sessionId);
 
   // 2) spaceId
-  const space = await fetchJson(HIGHTAIL_API + '/v1/spaces/url/' + encodeURIComponent(shareId) + '?status=SEND', {
+  const space = await hightailFetchJson(HIGHTAIL_API + '/v1/spaces/url/' + encodeURIComponent(shareId) + '?status=SEND', 'sessionId=' + sessionId, {
     headers: { 'User-Agent': HIGHTAIL_UA },
   }, 15000);
   const spaceId = String((space && space.id) || '');
@@ -3625,11 +3626,12 @@ async function resolveHightail(url, pwd) {
   // 3) 顶层文件列表（分页）+ 递归展开目录，最多 10 层防环。
   const files = [];
   const seenDirs = new Set();
+  const relay = await getRelayBase();
   async function walk(parentId, depth) {
     if (depth > 10) return;
     const LIMIT = 100;
     for (let offset = 0; ; offset += LIMIT) {
-      const children = await fetchHightailChildren(spaceId, shareId, parentId, offset, LIMIT);
+      const children = await fetchHightailChildren(spaceId, shareId, parentId, offset, LIMIT, sessionId);
       for (const f of children) {
         if (!f || f.isDeleted || f.gone) continue;
         if (f.isDirectory) {
@@ -3644,8 +3646,10 @@ async function resolveHightail(url, pwd) {
         if (!versionId) continue; // 无版本号的条目无法拼下载直链
         const name = String(f.name || 'file');
         const size = (f.size !== undefined && f.size !== null && f.size !== '') ? bytesToSize(Number(f.size)) : '';
-        const direct = 'https://download.spaces.hightail.com/api/v1/download/' + encodeURIComponent(versionId)
+        const directRaw = 'https://download.spaces.hightail.com/api/v1/download/' + encodeURIComponent(versionId)
           + '?redirectOnError=' + encodeURIComponent('/receive/' + shareId);
+        // 配置中转时下载入口也包进 relay：Worker 用 Cookie 取 307 后 302 到可直接访问的 S3 签名地址。
+        const direct = wrapRelayUrl(directRaw, relay);
         files.push({
           name: name,
           size: size,
@@ -3752,16 +3756,19 @@ function parseDropboxSize(contentRange, contentLength) {
   return Number.isFinite(total) && total > 0 ? total : 0;
 }
 
-// ---- 可选：Cloudflare Worker 自建中转 ----
-// 中国大陆直连 Dropbox 会被 DNS 污染 + IP 阻断（必超时），可在 Cloudflare 部署 docs/dropbox-relay-worker.js，
-// 然后在扩展 Service Worker 控制台执行：
-//   chrome.storage.local.set({ dropbox_relay: 'https://relay.example.com/' })
-// 启用后：解析探测与交给 App 的下载地址都改写为 <relay>?url=<encodeURIComponent(原地址)>，
-// Worker 在海外跟随 302、透传 Range 并流式回传（保留 Content-Disposition / Content-Range）。
+// ---- 可选：Cloudflare Worker 自建中转（支持 Dropbox / Hightail）----
+// 中国大陆直连 Dropbox / spaces.hightail.com 会被 DNS 污染 + IP 阻断（必超时），
+// 可在 Cloudflare 部署 docs/relay-worker.js，然后在扩展 Service Worker 控制台执行：
+//   chrome.storage.local.set({ relay_base: 'https://relay.example.com/' })
+// 启用后：解析请求与交给 App 的下载地址都改写为 <relay>?url=<encodeURIComponent(原地址)>，
+// Worker 在海外转发（Dropbox 透传 Range 流式回传；Hightail 下载入口由 Worker 解析 307 Location
+// 直接 302 到可直连的 S3 签名地址）。
 // 未配置时行为与原来完全一致。relay 地址自带 query（如 ?token=xxx）会被保留。
-const DROPBOX_RELAY_KEY = 'dropbox_relay';
+// 兼容早期文档里的键名 dropbox_relay。
+const RELAY_BASE_KEY = 'relay_base';
+const LEGACY_DROPBOX_RELAY_KEY = 'dropbox_relay';
 
-function normalizeDropboxRelay(raw) {
+function normalizeRelayBase(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
   try {
@@ -3774,19 +3781,19 @@ function normalizeDropboxRelay(raw) {
   }
 }
 
-async function getDropboxRelay() {
+async function getRelayBase() {
   try {
     if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) return '';
-    const got = await chrome.storage.local.get(DROPBOX_RELAY_KEY);
-    return normalizeDropboxRelay(got && got[DROPBOX_RELAY_KEY]);
+    const got = await chrome.storage.local.get([RELAY_BASE_KEY, LEGACY_DROPBOX_RELAY_KEY]);
+    return normalizeRelayBase(got && (got[RELAY_BASE_KEY] || got[LEGACY_DROPBOX_RELAY_KEY]));
   } catch (_) {
     return '';
   }
 }
 
-// 把 Dropbox 原始地址包进中转：<relay>?url=<encoded>（relay 已有 query 则合并）
-function wrapDropboxRelay(url, relay) {
-  const base = normalizeDropboxRelay(relay);
+// 把目标地址包进中转：<relay>?url=<encoded>（relay 已有 query 则合并）
+function wrapRelayUrl(url, relay) {
+  const base = normalizeRelayBase(relay);
   if (!base) return url;
   try {
     const u = new URL(base);
@@ -3795,6 +3802,18 @@ function wrapDropboxRelay(url, relay) {
   } catch (_) {
     return url;
   }
+}
+
+// 通过中转请求 Hightail API（扩展 fetch 不能手设 Cookie/Referer，改用自定义头 X-Relay-*，
+// 由 Worker 转成上游 Cookie/Referer；未配置中转时直接走 fetchJson，行为不变）。
+async function hightailFetchJson(url, cookie, opts, timeoutMs = 20000) {
+  const relay = await getRelayBase();
+  if (!relay) return await fetchJson(url, opts || {}, timeoutMs);
+  const headers = Object.assign({}, (opts && opts.headers) || {});
+  headers['X-Relay-Referer'] = HIGHTAIL_REFERER;
+  if (cookie) headers['X-Relay-Cookie'] = cookie;
+  // 中转域上不需要 Cookie，用 omit 避免带凭据跨域（Worker 侧 CORS 为 *）
+  return await fetchJson(wrapRelayUrl(url, relay), { headers: headers, credentials: 'omit' }, timeoutMs);
 }
 
 // 用 1 字节 Range GET 跟随重定向探测元信息（Content-Disposition 真名 + Content-Range 总大小）。
@@ -3824,8 +3843,8 @@ async function probeDropboxMeta(dlUrl) {
 
 async function resolveDropbox(url, pwd) {
   const dlUrl = buildDropboxDirectUrl(url);
-  const relay = await getDropboxRelay();
-  const fetchUrl = wrapDropboxRelay(dlUrl, relay);
+  const relay = await getRelayBase();
+  const fetchUrl = wrapRelayUrl(dlUrl, relay);
   let meta;
   try {
     meta = await probeDropboxMeta(fetchUrl);

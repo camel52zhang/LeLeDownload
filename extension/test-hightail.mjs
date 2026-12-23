@@ -28,6 +28,10 @@ const FN_NAMES = [
   'resolveHightail',
   'fetchJson',
   'bytesToSize',
+  'normalizeRelayBase',
+  'getRelayBase',
+  'wrapRelayUrl',
+  'hightailFetchJson',
 ];
 
 // ------------------ 工具：从源码切出 function NAME(...) {...} ------------------
@@ -58,7 +62,7 @@ function extractFunction(src, name) {
 
 function loadRealImpl() {
   const parts = [];
-  for (const c of ['HIGHTAIL_API', 'HIGHTAIL_UA', 'HIGHTAIL_REFERER', 'HIGHTAIL_AUTH_RULE_ID']) {
+  for (const c of ['HIGHTAIL_API', 'HIGHTAIL_UA', 'HIGHTAIL_REFERER', 'HIGHTAIL_AUTH_RULE_ID', 'RELAY_BASE_KEY', 'LEGACY_DROPBOX_RELAY_KEY']) {
     const i = BG.indexOf('const ' + c + ' =') >= 0 ? BG.indexOf('const ' + c + ' =') : BG.indexOf('let ' + c + ' =');
     if (i < 0) throw new Error('background.js 中找不到常量：' + c);
     // 常量均为单行声明；UA 字符串内部含 ';'，不能用 indexOf(';') 截断
@@ -111,6 +115,22 @@ function mockChrome() {
       updateSessionRules: async ({ addRules, removeRuleIds }) => {
         dnrRules = dnrRules.filter((r) => !(removeRuleIds || []).includes(r.id));
         dnrRules.push(...(addRules || []));
+      },
+    },
+  };
+}
+
+function mockChromeWithStorage(values) {
+  mockChrome();
+  globalThis.chrome.storage = {
+    local: {
+      get: async (key) => {
+        const keys = Array.isArray(key) ? key : [key];
+        const out = {};
+        for (const k of keys) {
+          if (values && Object.prototype.hasOwnProperty.call(values, k)) out[k] = values[k];
+        }
+        return out;
       },
     },
   };
@@ -497,6 +517,63 @@ test('[实源] handleHightailCapture 无法反查 shareId/spaceId 时直接放�
   assert.deepEqual({ ok: out.ok, abandoned: out.abandoned }, { ok: false, abandoned: true });
 });
 
+// ------------------ 可选：Cloudflare Worker 中转（relay_base） ------------------
+const RELAY = 'https://relay.example.com/';
+
+test('[实源] resolveHightail 配置中转：API 全部走 relay（带 X-Relay-Cookie/Referer），下载地址也包进 relay', async () => {
+  mockChromeWithStorage({ relay_base: RELAY });
+  const calls = mockFetch((u) => {
+    const pu = new URL(u);
+    assert.equal(pu.origin + pu.pathname, 'https://relay.example.com/');
+    const target = pu.searchParams.get('url') || '';
+    if (target.includes('/auth/sessionInfo')) return sessionInfo();
+    if (target.includes('/spaces/url/')) return spaceInfo();
+    if (target.includes('/files/') && target.includes('/untagged')) return listing([oneFile()]);
+    return null;
+  });
+  const out = await IMPL.resolveHightail(SHARE_URL, '');
+  mockChrome();
+
+  assert.equal(calls.length, 3);
+  // 第一个请求 sessionInfo 不带 Cookie；后续都带 X-Relay-Cookie = sessionId=<id>
+  assert.equal(calls[0].opts.headers['X-Relay-Cookie'], undefined);
+  assert.equal(calls[1].opts.headers['X-Relay-Cookie'], 'sessionId=' + SESSION_ID);
+  assert.equal(calls[2].opts.headers['X-Relay-Cookie'], 'sessionId=' + SESSION_ID);
+  for (const c of calls) {
+    assert.equal(c.opts.headers['X-Relay-Referer'], 'https://spaces.hightail.com/');
+  }
+  const targets = calls.map((c) => new URL(c.url).searchParams.get('url'));
+  assert.ok(targets[0].includes('/auth/sessionInfo'));
+  assert.equal(targets[1], 'https://api.spaces.hightail.com/api/v1/spaces/url/' + SHARE + '?status=SEND');
+  assert.ok(targets[2].includes('/files/' + SPACE_ID + '/untagged'));
+
+  const f = out.files[0];
+  assert.equal(f.name, oneFile().name);
+  const fu = new URL(f.url);
+  assert.equal(fu.origin + fu.pathname, 'https://relay.example.com/');
+  assert.equal(fu.searchParams.get('url'), DIRECT_URL, '下载入口应包进 relay（Worker 再 302 到 S3）');
+  assert.equal(f.headers.Cookie, 'sessionId=' + SESSION_ID, '回传 App 的 Cookie 头保持不变');
+  assert.equal(f.headers.Referer, 'https://spaces.hightail.com/');
+});
+
+test('[实源] hightailShareIdFromSpaceId 配置中转：反查请求也走 relay 并带 Cookie', async () => {
+  mockChromeWithStorage({ relay_base: RELAY });
+  const calls = mockFetch((u) => {
+    const pu = new URL(u);
+    const target = pu.searchParams.get('url') || '';
+    if (target.includes('/auth/sessionInfo')) return sessionInfo();
+    if (target.includes('/spaces/')) return res({ url: SHARE });
+    return null;
+  });
+  const shareId = await IMPL.hightailShareIdFromSpaceId(SPACE_ID);
+  mockChrome();
+  assert.equal(shareId, SHARE);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].opts.headers['X-Relay-Cookie'], 'sessionId=' + SESSION_ID);
+  assert.equal(new URL(calls[1].url).searchParams.get('url'),
+    'https://api.spaces.hightail.com/api/v1/spaces/' + SPACE_ID);
+});
+
 // ------------------ 变异守卫：源码关键片段必须存在 ------------------
 test('[实源] 源码关键契约防变异', () => {
   assert.ok(BG.includes("case 'hightail': return await resolveHightail(req.url, req.pwd);"), 'dispatcher 必须挂载 hightail');
@@ -509,4 +586,7 @@ test('[实源] 源码关键契约防变异', () => {
   assert.ok(BG.includes('function hightailSpaceIdFromDirectUrl(url)'), '必须有 /download-error spaceId 反查纯函数');
   assert.ok(BG.includes('async function hightailShareIdFromSpaceId(spaceId)'), '必须有 spaces/<spaceId> 反查函数');
   assert.ok(BG.includes('if (!shareId) {\n    const spaceId = hightailSpaceIdFromDirectUrl(item.url);'), 'handleHightailCapture 必须在旧路径失败时回退 spaceId 路径');
+  assert.ok(BG.includes('hightailFetchJson(HIGHTAIL_API + \'/v1/spaces/url/\''), 'spaces/url 必须走 hightailFetchJson（支持中转）');
+  assert.ok(BG.includes('X-Relay-Cookie'), '中转请求必须用 X-Relay-Cookie 注入 sessionId');
+  assert.ok(BG.includes('const direct = wrapRelayUrl(directRaw, relay);'), '下载入口必须支持包进 relay');
 });

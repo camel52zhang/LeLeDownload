@@ -134,8 +134,8 @@ extension/
 > 在 Dropbox 预览页直接点「下载」时，浏览器给出的是 CDN 一次性临时链，且会拦下带 Range/Referer 的请求（403）。
 > 扩展会自动回到分享页重新解析出 `dl=1` 永久直链与真实文件名再交给桌面端下载，不会出现保存成 `file` 或 403 报错。
 >
-> **中国大陆网络**：Dropbox 全系域名被网络阻断，直连必超时。可开启代理（系统代理模式即可），
-> 或按 [`docs/dropbox-relay.md`](docs/dropbox-relay.md) 用 Cloudflare Worker 自建中转，免 VPN 解析下载。
+> **中国大陆网络**：Dropbox 与 `spaces.hightail.com` 均被网络阻断，直连必超时。可开启代理（系统代理模式即可），
+> 或按 [`docs/cloudflare-relay.md`](docs/cloudflare-relay.md) 用 Cloudflare Worker 自建中转，免 VPN 解析下载。
 
 ### 工作原理（为什么要装扩展）
 
@@ -188,11 +188,11 @@ chrome.storage.local.set({ tianyi_api_key: '你的apikey' })
 - **Dropbox 链接提示「返回的是网页而不是文件」**
   通常是链接已过期、设置了访问密码，或粘贴的是 `dl=0` 预览页（解析器已自动改写 `dl=1`，
   仍失败请确认链接在浏览器里能直接下载）。
-- **Dropbox 解析超时 / 报「无法直连 Dropbox」**
-  Dropbox 域名在中国大陆网络层被封（DNS 污染 + IP 阻断），必须经代理访问。不需要开全局 VPN/TUN，
-  只要代理软件开启**系统代理**（Chrome/Edge 扩展与桌面下载器默认都会跟随系统代理）即可；
-  不想开任何代理软件，可部署 Cloudflare Worker 自建中转（见 [`docs/dropbox-relay.md`](docs/dropbox-relay.md)），
-  然后在扩展 Service Worker 控制台配置 `chrome.storage.local.set({ dropbox_relay: 'https://你的中转域名/' })`。
+- **Dropbox / Hightail 解析超时、报「无法直连」或提示网络错误**
+  Dropbox 与 Hightail（`spaces.hightail.com`）域名在中国大陆网络层被封（DNS 污染 + IP 阻断），必须经代理访问。
+  不需要开全局 VPN/TUN，只要代理软件开启**系统代理**（Chrome/Edge 扩展与桌面下载器默认都会跟随系统代理）即可；
+  不想开任何代理软件，可部署 Cloudflare Worker 自建中转（见 [`docs/cloudflare-relay.md`](docs/cloudflare-relay.md)），
+  然后在扩展 Service Worker 控制台配置 `chrome.storage.local.set({ relay_base: 'https://你的中转域名/' })`。
 - **Dropbox 预览页点下载提示 403 / 文件名是 `file`**
   已修复（v26.12.2302）：接管时优先由分享页解析 `dl=1` 直链与真名。若仍复现，请确认已更新到新版本、
   并在 `chrome://extensions` 重新加载扩展；尽量保持 Dropbox 标签页处于打开状态再点下载。
