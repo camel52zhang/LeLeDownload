@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>乐乐下载器 - 设置</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Microsoft YaHei', sans-serif;
+      background: #f3f4f6;
+      color: #1f2937;
+      padding: 32px 16px;
+    }
+    .card {
+      max-width: 640px;
+      margin: 0 auto;
+      background: #fff;
+      border-radius: 16px;
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.08);
+      padding: 28px;
+    }
+    h1 { font-size: 20px; margin-bottom: 6px; }
+    .sub { font-size: 13px; color: #6b7280; margin-bottom: 24px; }
+    h2 { font-size: 15px; margin-bottom: 10px; }
+    .field { margin-bottom: 16px; }
+    .field label { display: block; font-size: 13px; color: #374151; margin-bottom: 6px; }
+    .field input {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #d1d5db;
+      border-radius: 8px;
+      font-size: 14px;
+      outline: none;
+    }
+    .field input:focus { border-color: #6366f1; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15); }
+    .buttons { display: flex; gap: 10px; margin-bottom: 10px; }
+    button {
+      padding: 9px 18px;
+      border: none;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #relaySave { background: #4f46e5; color: #fff; }
+    #relaySave:hover { background: #4338ca; }
+    #relayClear { background: #e5e7eb; color: #374151; }
+    #relayClear:hover { background: #d1d5db; }
+    .status { font-size: 13px; color: #059669; margin-bottom: 10px; }
+    .hint { font-size: 12px; line-height: 1.7; color: #6b7280; margin-top: 8px; }
+    code { background: #f3f4f6; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+    a { color: #4f46e5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>乐乐下载器设置</h1>
+    <p class="sub">Dropbox / Hightail 网络中转（Cloudflare Worker）</p>
+
+    <div class="field">
+      <label for="relayInput">中转地址</label>
+      <input type="text" id="relayInput" placeholder="https://relay.你的域名.com/?token=xxx" />
+    </div>
+    <div class="buttons">
+      <button id="relaySave" type="button">保存</button>
+      <button id="relayClear" type="button">清除（恢复直连）</button>
+    </div>
+    <p class="status" id="relayStatus"></p>
+
+    <p class="hint">
+      中国大陆网络无法直连 Dropbox 与 <code>spaces.hightail.com</code>。部署 Cloudflare Worker 中转后，把中转地址填到这里即可免 VPN 解析与下载；留空/清除则走直连。<br>
+      部署方法与 Worker 代码见仓库 <code>docs/cloudflare-relay.md</code> / <code>docs/relay-worker.js</code>。<br>
+      地址可带 token，例如 <code>https://relay.example.com/?token=你的令牌</code>。<br>
+      修改后如未生效，请到 <code>chrome://extensions</code> 重新加载扩展。
+    </p>
+  </div>
+  <script src="relay-settings.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

@@ -8,6 +8,24 @@ document.addEventListener('DOMContentLoaded', () => {
   const openAppLink = document.getElementById('openApp');
   const autoCapture = document.getElementById('autoCapture');
   
+  // 网络中转（Dropbox / Hightail）配置：逻辑见 relay-settings.js
+  try {
+    if (window.LeleRelaySettings && window.LeleRelaySettings.initRelaySettings) {
+      window.LeleRelaySettings.initRelaySettings();
+    }
+  } catch (_) { /* ignore */ }
+
+  // 打开扩展选项页（chrome://extensions → 乐乐下载器 → 扩展程序选项，或弹窗底部「设置」）
+  const openOptions = document.getElementById('openOptions');
+  if (openOptions) {
+    openOptions.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (chrome.runtime && typeof chrome.runtime.openOptionsPage === 'function') {
+        chrome.runtime.openOptionsPage();
+      }
+    });
+  }
+
   // 自动接管开关：回显当前设置，变更时持久化
   try {
     chrome.storage.local.get(['autoCapture'], (res) => {

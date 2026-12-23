@@ -184,6 +184,61 @@
       text-align: left;
     }
     
+    .settings h3 {
+      font-size: 14px;
+      margin-bottom: 10px;
+    }
+    
+    .settings input[type="text"] {
+      width: 100%;
+      padding: 9px 12px;
+      border: none;
+      border-radius: 8px;
+      font-size: 13px;
+      outline: none;
+      background: rgba(255, 255, 255, 0.9);
+      color: #333;
+    }
+    
+    .settings input[type="text"]::placeholder {
+      color: #999;
+    }
+    
+    .relay-btns {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    
+    .relay-btns button {
+      flex: 1;
+      padding: 8px;
+      border: none;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    
+    #relaySave {
+      background: #4ade80;
+      color: #166534;
+    }
+    
+    #relaySave:hover {
+      background: #22c55e;
+    }
+    
+    #relayClear {
+      background: rgba(255, 255, 255, 0.25);
+      color: #fff;
+    }
+    
+    #relayClear:hover {
+      background: rgba(255, 255, 255, 0.35);
+    }
+    
     .footer {
       margin-top: 16px;
       text-align: center;
@@ -230,11 +285,23 @@
     <p class="tips">开启后，浏览器开始下载时自动交由乐乐下载器接管（类似 IDM）</p>
   </div>
   
-  <div class="footer">
-    <a href="#" id="openApp">打开主程序</a> · 
-    <a href="#">设置</a>
+  <div class="settings">
+    <h3>网络中转（Dropbox / Hightail）</h3>
+    <input type="text" id="relayInput" placeholder="https://relay.你的域名.com/?token=xxx" />
+    <div class="relay-btns">
+      <button id="relaySave" type="button">保存</button>
+      <button id="relayClear" type="button">清除</button>
+    </div>
+    <p class="tips" id="relayStatus"></p>
+    <p class="tips">国内直连 Dropbox / Hightail 会被阻断；填入 Cloudflare Worker 中转地址即可免 VPN 解析与下载。</p>
   </div>
   
+  <div class="footer">
+    <a href="#" id="openApp">打开主程序</a> · 
+    <a href="#" id="openOptions">设置</a>
+  </div>
+  
+  <script src="relay-settings.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

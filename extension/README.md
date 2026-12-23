@@ -81,9 +81,13 @@ App 收到直链  ◀──POST /api/netdisk/resolve/result──  仅回传直�
 chrome.storage.local.set({ aliyun_refresh_token: '你的refresh_token' })
 chrome.storage.local.set({ tianyi_api_key: '你的52api.cn apikey' })
 
+// 高级用法：也可在扩展弹窗 / 选项页（chrome://extensions → 扩展程序选项）里直接填写中转地址，无需执行命令
 // Dropbox / Hightail 自建中转（可选，见 docs/cloudflare-relay.md；配置后解析与下载都走中转，免 VPN）
 chrome.storage.local.set({ relay_base: 'https://relay.你的域名.com/' })
 ```
+
+> 弹窗与选项页（`popup.html` / `options.html`）共用 `relay-settings.js` 读写 `relay_base`；
+> `background.js` 解析 Dropbox / Hightail 时读取同一键。
 
 ### 轮询与休眠
 

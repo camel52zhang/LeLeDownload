@@ -192,7 +192,8 @@ chrome.storage.local.set({ tianyi_api_key: '你的apikey' })
   Dropbox 与 Hightail（`spaces.hightail.com`）域名在中国大陆网络层被封（DNS 污染 + IP 阻断），必须经代理访问。
   不需要开全局 VPN/TUN，只要代理软件开启**系统代理**（Chrome/Edge 扩展与桌面下载器默认都会跟随系统代理）即可；
   不想开任何代理软件，可部署 Cloudflare Worker 自建中转（见 [`docs/cloudflare-relay.md`](docs/cloudflare-relay.md)），
-  然后在扩展 Service Worker 控制台配置 `chrome.storage.local.set({ relay_base: 'https://你的中转域名/' })`。
+  然后在扩展弹窗的「网络中转（Dropbox / Hightail）」里填入中转地址保存（或在 `chrome://extensions` → 乐乐下载器 →
+  扩展程序选项里填写）即可，无需手工执行命令。
 - **Dropbox 预览页点下载提示 403 / 文件名是 `file`**
   已修复（v26.12.2302）：接管时优先由分享页解析 `dl=1` 直链与真名。若仍复现，请确认已更新到新版本、
   并在 `chrome://extensions` 重新加载扩展；尽量保持 Dropbox 标签页处于打开状态再点下载。

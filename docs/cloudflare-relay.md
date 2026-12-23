@@ -61,29 +61,29 @@ curl -sS -D - -o /dev/null -G "https://relay.你的域名.com/" \
 
 ## 三、在乐乐下载器里启用
 
-当前扩展已内置中转支持（`background.js` 读取 `chrome.storage.local.relay_base`）。配置一次即可：
+扩展已内置中转设置界面（`chrome.storage.local.relay_base`），不需要手工执行命令：
 
-1. 打开浏览器 `chrome://extensions` → 找到「乐乐下载器」扩展 → 点 **Service Worker**（打开扩展控制台）。
-2. 执行（地址换成你自己的；有 token 就带上）：
+1. **方式 A（推荐）**：点击浏览器工具栏的「乐乐下载器」图标 → 在「网络中转（Dropbox / Hightail）」输入框填入中转地址（有 token 就带上），点「保存」。
+2. **方式 B**：打开 `chrome://extensions` → 找到「乐乐下载器」→ 点「扩展程序选项」（或弹窗底部「设置」）→ 填写中转地址保存。
+3. 保存后立即生效（如未生效，在 `chrome://extensions` 重新加载扩展一次）。
 
-```js
-chrome.storage.local.set({
-  relay_base: 'https://relay.你的域名.com/'   // 有 token 时：'https://relay.你的域名.com/?token=你的令牌'
-})
+地址示例：
+
+```
+https://relay.你的域名.com/
+https://relay.你的域名.com/?token=你的令牌
 ```
 
-> 早期文档里的键名 `dropbox_relay` 仍兼容（`relay_base` 优先），建议统一改用 `relay_base`。
+> 早期文档里的键名 `dropbox_relay` 仍兼容（`relay_base` 优先）；在界面里保存时会自动清理旧键。
+>
+> 高级用法（命令行/脚本）：在扩展 Service Worker 控制台执行 `chrome.storage.local.set({ relay_base: 'https://relay.你的域名.com/' })`，与界面等价。
 
-3. 关掉 VPN / 代理软件，回到乐乐下载器「网盘解析」粘贴 Dropbox 或 Hightail 分享链接 → 解析 → 加入下载。
+4. 关掉 VPN / 代理软件，回到乐乐下载器「网盘解析」粘贴 Dropbox 或 Hightail 分享链接 → 解析 → 加入下载。
    - Dropbox：解析探测与下载地址都会走 `https://relay.你的域名.com/?url=...`；
    - Hightail：API 请求走中转（扩展用 `X-Relay-Cookie` / `X-Relay-Referer` 自定义头注入 sessionId），下载地址为 `https://relay.你的域名.com/?url=<下载入口>`，下载时 Worker 302 到 S3 签名地址，下载器直连 S3；
    - 任务里看到的地址以你的中转域名为前缀，属正常现象。
 
-取消中转（恢复直连）：
-
-```js
-chrome.storage.local.remove('relay_base')
-```
+取消中转（恢复直连）：在弹窗/选项页点「清除」，或在控制台执行 `chrome.storage.local.remove('relay_base')`。
 
 > 注意：扩展代码更新后需在 `chrome://extensions` 重新加载扩展，再执行上面的配置。
 
