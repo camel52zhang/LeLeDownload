@@ -26,6 +26,8 @@ const FN_NAMES = [
   'probeDropboxMeta',
   'resolveDropbox',
   'isDropboxDownloadUrl',
+  'dropboxSharePageFromUrl',
+  'findDropboxSharePage',
   'resolveDropboxDownloadName',
   'handleDropboxCapture',
   'bytesToSize',
@@ -84,9 +86,9 @@ function loadRealImpl() {
     parts.push(BG.slice(i, e < 0 ? BG.length : e));
   }
   for (const n of FN_NAMES) parts.push(extractFunction(BG, n));
-  // handleDropboxCapture 依赖的通用接管在测试里用可替换桩记录参数（item, filename）
-  parts.push('async function handleGenericCapture(item, filename) {'
-    + ' if (globalThis.__captureStub) return await globalThis.__captureStub(item, filename);'
+  // handleDropboxCapture 依赖的通用接管在测试里用可替换桩记录参数（item, filename, options）
+  parts.push('async function handleGenericCapture(item, filename, options) {'
+    + ' if (globalThis.__captureStub) return await globalThis.__captureStub(item, filename, options);'
     + ' return { ok: true }; }');
   parts.push('return {' + FN_NAMES.join(',') + '};');
   return new Function(parts.join('\n'))();
@@ -275,6 +277,19 @@ test('resolveDropbox 网络异常包装为人话错误', async () => {
 // ------------------ 网页点下载接管（onCreated） ------------------
 const CDN_URL = 'https://uc2c01f0a509403bdbffa04d2249.dl.dropboxusercontent.com/cd/0/get/DOX0/file?_download_id=22137213543080606119252743849015765';
 
+function setChrome(v) {
+  if (v === undefined) delete globalThis.chrome;
+  else globalThis.chrome = v;
+}
+function captureStub() {
+  const box = { calls: [] };
+  globalThis.__captureStub = async (item, filename, options) => {
+    box.calls.push({ item, filename, options });
+    return { ok: true };
+  };
+  return box;
+}
+
 test('isDropboxDownloadUrl 识别 CDN 直链与 dropbox.com 分享链，不误伤相似域', () => {
   assert.equal(IMPL.isDropboxDownloadUrl(CDN_URL), true);
   assert.equal(IMPL.isDropboxDownloadUrl(REAL_DIRECT), true);
@@ -285,61 +300,129 @@ test('isDropboxDownloadUrl 识别 CDN 直链与 dropbox.com 分享链，不误�
   assert.equal(IMPL.isDropboxDownloadUrl(''), false);
 });
 
-test('handleDropboxCapture：Range GET 探测到真名后以真名下发（不传 item.filename=file）', async () => {
-  mockFetch((u, o) => {
-    assert.equal(o.method, 'GET');
-    assert.equal(o.headers.Range, 'bytes=0-0');
+test('dropboxSharePageFromUrl 只接受 dropbox.com 分享页路径，不接受 CDN 链', () => {
+  assert.equal(IMPL.dropboxSharePageFromUrl(REAL_URL), REAL_URL);
+  assert.equal(IMPL.dropboxSharePageFromUrl(REAL_DIRECT), REAL_DIRECT);
+  assert.equal(IMPL.dropboxSharePageFromUrl('https://www.dropbox.com/home'), '');
+  assert.equal(IMPL.dropboxSharePageFromUrl(CDN_URL), '');
+  assert.equal(IMPL.dropboxSharePageFromUrl('https://example.com/scl/fi/x/a.ai'), '');
+  assert.equal(IMPL.dropboxSharePageFromUrl(''), '');
+});
+
+test('handleDropboxCapture 首选：从 item.referrer 取分享页，走 resolveDropbox 拿 dl=1 直链+真名', async () => {
+  setChrome(undefined);
+  const calls = mockFetch((u) => {
+    // 应探测改写后的 dl=1 分享直链，而不是 CDN 临时链
+    assert.equal(u, REAL_DIRECT);
     return mkRes(206, {
       'content-range': 'bytes 0-0/' + REAL_SIZE,
       'content-disposition': REAL_CD,
       'content-type': 'application/binary',
     }, { cancel: async () => {} });
   });
-  let captured = null;
-  globalThis.__captureStub = async (item, filename) => { captured = filename; return { ok: true }; };
+  const box = captureStub();
+  const out = await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file', referrer: REAL_URL });
+  assert.equal(out.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(box.calls.length, 1);
+  assert.equal(box.calls[0].item.url, REAL_DIRECT, '下发给 App 的应是 dl=1 直链，而非 CDN 临时链');
+  assert.equal(box.calls[0].filename, 'PLEATED CUPS CORSET.ai');
+  assert.equal(box.calls[0].options.headers.Referer, 'https://www.dropbox.com/');
+});
+
+test('handleDropboxCapture：item.referrer 缺失时从已打开的 Dropbox 标签页取分享页', async () => {
+  setChrome({
+    runtime: {},
+    tabs: {
+      query: (_q, cb) => cb([
+        { url: 'https://www.dropbox.com/home' },
+        { url: REAL_URL },
+      ]),
+    },
+  });
+  mockFetch((u) => mkRes(206, {
+    'content-range': 'bytes 0-0/' + REAL_SIZE,
+    'content-disposition': REAL_CD,
+    'content-type': 'application/binary',
+  }, { cancel: async () => {} }));
+  const box = captureStub();
+  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
+  setChrome(undefined);
+  assert.equal(box.calls.length, 1);
+  assert.equal(box.calls[0].item.url, REAL_DIRECT);
+  assert.equal(box.calls[0].filename, 'PLEATED CUPS CORSET.ai');
+});
+
+test('handleDropboxCapture：分享页探测失败时仍用 dl=1 直链 + 路径兜底名', async () => {
+  setChrome(undefined);
+  mockFetch(() => mkRes(403, {}));
+  const box = captureStub();
+  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file', referrer: REAL_URL });
+  assert.equal(box.calls.length, 1);
+  assert.equal(box.calls[0].item.url, REAL_DIRECT);
+  assert.equal(box.calls[0].filename, 'PLEATED-CUPS-CORSET.ai');
+  assert.equal(box.calls[0].options.headers.Referer, 'https://www.dropbox.com/');
+});
+
+test('handleDropboxCapture 回退 CDN：普通 GET（不带 Range）拿真名，且跳过浏览器头', async () => {
+  setChrome(undefined);
+  const calls = mockFetch((u, o) => {
+    assert.equal(u, CDN_URL);
+    assert.equal(o.method, 'GET');
+    assert.equal(o.headers, undefined, 'CDN 链不能带 Range：实测带 Range 会被 403');
+    return mkRes(200, {
+      'content-disposition': REAL_CD,
+      'content-type': 'application/binary',
+      'content-length': String(REAL_SIZE),
+    }, { cancel: async () => {} });
+  });
+  const box = captureStub();
   const out = await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
   assert.equal(out.ok, true);
-  assert.equal(captured, 'PLEATED CUPS CORSET.ai');
+  assert.equal(calls.length, 1);
+  assert.equal(box.calls.length, 1);
+  assert.equal(box.calls[0].item.url, CDN_URL);
+  assert.equal(box.calls[0].filename, 'PLEATED CUPS CORSET.ai');
+  assert.equal(box.calls[0].options.skipBrowserHeaders, true, '不能下发浏览器 Cookie/Referer/UA（会被 Dropbox CDN 403）');
 });
 
-test('handleDropboxCapture：Range 被拒（403）时 HEAD 兜底仍能拿真名', async () => {
-  const calls = mockFetch((u, o) => {
-    if (o.method === 'GET') return mkRes(403, {});
-    if (o.method === 'HEAD') return mkRes(200, { 'content-disposition': REAL_CD, 'content-type': 'application/json' });
-    return null;
-  });
-  let captured = 'x';
-  globalThis.__captureStub = async (item, filename) => { captured = filename; return { ok: true }; };
-  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
-  assert.equal(calls.length, 2);
-  assert.equal(captured, 'PLEATED CUPS CORSET.ai');
-});
-
-test('handleDropboxCapture：探测全失败时不传占位名 file（交 App 解析 content-disposition）', async () => {
-  mockFetch((u, o) => mkRes(404, {}));
-  let captured = 'x';
-  globalThis.__captureStub = async (item, filename) => { captured = filename; return { ok: true }; };
-  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
-  assert.equal(captured, undefined);
-});
-
-test('handleDropboxCapture：探测网络异常也不崩溃、不传占位名', async () => {
-  mockFetch(() => { throw new Error('network down'); });
-  let captured = 'x';
-  globalThis.__captureStub = async (item, filename) => { captured = filename; return { ok: true }; };
-  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
-  assert.equal(captured, undefined);
-});
-
-test('handleDropboxCapture：filename=unspecified 视为无真名，走兜底', async () => {
+test('handleDropboxCapture 回退 CDN：收到 filename=unspecified 视为无真名，不传占位名 file', async () => {
+  setChrome(undefined);
   mockFetch((u, o) => {
-    if (o.method === 'GET') return mkRes(206, { 'content-disposition': 'attachment; filename=unspecified' }, { cancel: async () => {} });
+    if (o.method === 'GET') return mkRes(200, { 'content-disposition': 'attachment; filename=unspecified' }, { cancel: async () => {} });
     return mkRes(200, { 'content-disposition': 'attachment; filename=unspecified' });
   });
-  let captured = 'x';
-  globalThis.__captureStub = async (item, filename) => { captured = filename; return { ok: true }; };
+  const box = captureStub();
   await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
-  assert.equal(captured, undefined);
+  assert.equal(box.calls[0].filename, undefined);
+  assert.equal(box.calls[0].options.skipBrowserHeaders, true);
+});
+
+test('handleDropboxCapture 回退 CDN：GET 失败时 HEAD 兜底仍能拿真名', async () => {
+  setChrome(undefined);
+  const calls = mockFetch((u, o) => {
+    if (o.method === 'GET') return mkRes(403, {});
+    if (o.method === 'HEAD') return mkRes(200, { 'content-disposition': REAL_CD });
+    return null;
+  });
+  const box = captureStub();
+  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
+  assert.equal(calls.length, 2);
+  assert.equal(box.calls[0].filename, 'PLEATED CUPS CORSET.ai');
+});
+
+test('handleDropboxCapture 回退 CDN：探测全失败/网络异常也不崩溃、不传占位名', async () => {
+  setChrome(undefined);
+  mockFetch(() => mkRes(404, {}));
+  let box = captureStub();
+  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
+  assert.equal(box.calls[0].filename, undefined);
+
+  mockFetch(() => { throw new Error('network down'); });
+  box = captureStub();
+  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
+  assert.equal(box.calls[0].filename, undefined);
+  assert.equal(box.calls[0].options.skipBrowserHeaders, true);
 });
 
 // ------------------ 变异守卫：源码关键片段必须存在 ------------------
@@ -352,5 +435,7 @@ test('[实源] 源码关键契约防变异', () => {
   assert.ok(BG.includes("if (meta.ctype.includes('text/html'))"), '必须拦截 200 text/html（分享页）');
   assert.ok(BG.includes('if (isDropboxDownloadUrl(item.url))'), 'onCreated 必须挂载 Dropbox 下载接管分支');
   assert.ok(BG.includes('handleDropboxCapture(item).catch('), 'Dropbox 接管异常必须兜底');
-  assert.ok(BG.includes('handleGenericCapture(item, realName || undefined)'), '探测失败时不得把占位名 file 传给 App');
+  assert.ok(BG.includes('resolveDropbox(sharePage, \'\')'), 'Dropbox 接管应优先用分享页走 resolveDropbox');
+  assert.ok(BG.includes('{ skipBrowserHeaders: true }'), 'CDN 回退不得下发浏览器头（避免 403）');
+  assert.ok(BG.includes('referrerPolicy: \'no-referrer\''), 'CDN 探测不得带 Referer（避免 403）');
 });

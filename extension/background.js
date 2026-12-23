@@ -592,7 +592,7 @@ async function isAlreadyDownloaded(url) {
 
 // 通用分支善后：仅 App 确认接收（res.ok）才取消浏览器默认下载并通知；
 // App 离线 / 接管失败 / 放弃接管时保持浏览器原生下载不取消（兜底逻辑与旧版一致）。
-async function handleGenericCapture(item, filename) {
+async function handleGenericCapture(item, filename, options) {
   // 通知展示用名字：filename 可能被有意置空（如 Dropbox 探测不到真名时不让
   // Chrome 的占位名 `file` 当显式名传给 App），此时仅用于提示文案，不参与下发。
   const label = filename || '文件';
@@ -607,7 +607,12 @@ async function handleGenericCapture(item, filename) {
     notify('该文件已下载过，已跳过：' + label);
     return { ok: true, deduped: true };
   }
-  const plan = await planGenericCapture(item);
+  // options.skipBrowserHeaders：不组装浏览器上下文（Cookie/Referer/浏览器 UA），
+  //   用于 Dropbox 这类 CDN 临时链——带 Referer/浏览器 UA+Range 会被 CDN 403；
+  // options.headers：显式指定下发头（优先于浏览器上下文，undefined 表示无头）。
+  const plan = (options && (options.skipBrowserHeaders || options.headers !== undefined))
+    ? { send: true, headers: options.headers }
+    : await planGenericCapture(item);
   if (!plan.send) {
     return { ok: false, abandoned: true };
   }
@@ -816,12 +821,16 @@ async function handleHightailCapture(item) {
   return await handleGenericCapture(item, realName);
 }
 
-// Dropbox 网页下载接管（2026-12-23）：网页预览页/文件页点下载时，Chrome 的 onCreated
-// 给出的 item.url 是 CDN 直链（uc*.dl.dropboxusercontent.com/cd/0/get/.../file?_download_id=...），
-// item.filename 往往只是 URL 末段 `file`（无后缀）——透传给 App 会被当成显式文件名，
-// 原样落盘成 `file`（真实事故：44MB 文件下完，任务名/保存名都丢了真名与后缀）。
-// 这里先探测 Content-Disposition 拿真实文件名再走通用接管；探测失败则传空名，
-// 让 App 的 extract_filename 从 content-disposition 解析，绝不透传 `file` 占位名。
+// Dropbox 网页下载接管（2026-12-23，第二版）：网页预览页/文件页点下载时，Chrome 的 onCreated
+// 给出的 item.url 是 CDN 临时链（uc*.dl.dropboxusercontent.com/cd/0/get/.../file?_download_id=...），
+//   ① item.filename 往往只是 URL 末段 `file`（无后缀）→ 透传会落盘成 `file`；
+//   ② 该临时链对带 `Range` / `Referer` 的请求会 403（实测：App 用浏览器 UA + Referer 下它必 403），
+//      且 _download_id 短时有效（过期即 410/403），不适合作为交给 App 的下载地址。
+// 因此优先从当前页面（item.referrer 或已打开的 Dropbox 标签页）取回分享页链接
+// （https://www.dropbox.com/scl/fi/...?rlkey=...&dl=0），复用已验证的 resolveDropbox：
+// 改写 dl=1 得到长期有效的直链 + Content-Disposition 真实文件名/大小，再交给 App。
+// 取不到分享页才回退到探测 CDN 链真名（无 Range 普通 GET，避免 403），并以「无浏览器头」
+// 方式下发（App 用原生 UA 下载），并且绝不把 `file` 占位名当显式文件名传给 App。
 function isDropboxDownloadUrl(url) {
   if (!url || typeof url !== 'string') return false;
   try {
@@ -831,6 +840,40 @@ function isDropboxDownloadUrl(url) {
   } catch (_) {
     return false;
   }
+}
+
+// 从 URL 中取 Dropbox 分享页地址（非分享页/非 dropbox.com 返回 ''）。保留原始 query（rlkey/st/dl）。
+function dropboxSharePageFromUrl(url) {
+  if (!url || typeof url !== 'string') return '';
+  try {
+    const u = new URL(url);
+    const h = u.hostname.toLowerCase();
+    if (!(h === 'dropbox.com' || h.endsWith('.dropbox.com'))) return '';
+    if (!DROPBOX_SHARE_PATH_RE.test(u.pathname)) return '';
+    return u.toString();
+  } catch (_) {
+    return '';
+  }
+}
+
+// 找到触发本次下载的 Dropbox 分享页：优先进程给的 item.referrer，其次查已打开的 Dropbox 标签页。
+async function findDropboxSharePage(item) {
+  const fromRef = dropboxSharePageFromUrl(item && item.referrer);
+  if (fromRef) return fromRef;
+  try {
+    if (typeof chrome === 'undefined' || !chrome.tabs || typeof chrome.tabs.query !== 'function') return '';
+    const tabs = await new Promise((resolve) => {
+      chrome.tabs.query({ url: ['https://www.dropbox.com/*', 'https://*.dropbox.com/*'] }, (list) => {
+        if (chrome.runtime && chrome.runtime.lastError) resolve([]);
+        else resolve(list || []);
+      });
+    });
+    for (const t of tabs || []) {
+      const sp = dropboxSharePageFromUrl(t && t.url);
+      if (sp) return sp;
+    }
+  } catch (_) { /* ignore */ }
+  return '';
 }
 
 const dropboxCooldownMap = new Map();
@@ -844,25 +887,38 @@ function isDropboxCaptureCooling(url) {
 }
 
 async function resolveDropboxDownloadName(url) {
-  // 1) 1 字节 Range GET（与网盘解析同一探测，稳定拿 Content-Disposition 真名）
+  // 1) 普通 GET（不带 Range / Referer）：CDN 临时链对 Range 或 Referer 易 403；
+  //    读到响应头后立刻取消 body，不把整个文件拉下来。
   try {
-    const meta = await probeDropboxMeta(url);
-    if (meta.status >= 200 && meta.status < 300 && !meta.ctype.includes('text/html')) {
-      const n = parseDropboxFilename(meta.cd);
-      if (n) return n;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const resp = await fetch(url, {
+        method: 'GET', redirect: 'follow', credentials: 'omit', cache: 'no-store',
+        referrerPolicy: 'no-referrer', signal: controller.signal,
+      });
+      try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch (_) { /* ignore */ }
+      const ct = String((resp.headers && resp.headers.get('content-type')) || '').toLowerCase();
+      if (resp.status >= 200 && resp.status < 300 && !ct.includes('text/html')) {
+        const n = parseDropboxFilename(String((resp.headers && resp.headers.get('content-disposition')) || ''));
+        if (n) return n;
+      }
+    } finally {
+      clearTimeout(timer);
     }
   } catch (e) {
-    console.log('[乐乐] Dropbox Range 探测真名失败，尝试 HEAD：', e);
+    console.log('[乐乐] Dropbox GET 探测真名失败，尝试 HEAD：', e);
   }
-  // 2) HEAD 跟随重定向兜底（Range 偶发 403 时 HEAD 仍可能返回真名）
+  // 2) HEAD 兜底
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15000);
     try {
       const resp = await fetch(url, {
-        method: 'HEAD', redirect: 'follow', credentials: 'omit', cache: 'no-store', signal: controller.signal,
+        method: 'HEAD', redirect: 'follow', credentials: 'omit', cache: 'no-store',
+        referrerPolicy: 'no-referrer', signal: controller.signal,
       });
-      if (resp.ok) {
+      if (resp.status >= 200 && resp.status < 300) {
         const n = parseDropboxFilename(String((resp.headers && resp.headers.get('content-disposition')) || ''));
         if (n) return n;
       }
@@ -874,14 +930,44 @@ async function resolveDropboxDownloadName(url) {
 }
 
 async function handleDropboxCapture(item) {
+  // 首选：用分享页走 resolveDropbox（长期有效 dl=1 直链 + 真名 + 大小；无需 CDN 临时链）
+  const sharePage = await findDropboxSharePage(item);
+  if (sharePage) {
+    try {
+      const out = await resolveDropbox(sharePage, '');
+      const f = out && out.files && out.files[0];
+      if (f && f.url) {
+        console.log('[乐乐] Dropbox 接管：由分享页解析出 ' + f.name + (f.size ? '（' + f.size + '）' : ''));
+        return await handleGenericCapture(
+          Object.assign({}, item, { url: f.url }),
+          f.name,
+          { headers: f.headers },
+        );
+      }
+    } catch (e) {
+      console.log('[乐乐] Dropbox 分享页解析失败，回退 dl=1 直链 + 路径名：', e);
+    }
+    // resolveDropbox 探测失败时仍用改写后的 dl=1 直链（长期有效），名字用路径末段兜底
+    try {
+      const directUrl = buildDropboxDirectUrl(sharePage);
+      const name = dropboxNameFromUrl(sharePage) || undefined;
+      return await handleGenericCapture(
+        Object.assign({}, item, { url: directUrl }),
+        name,
+        { headers: { 'Referer': 'https://www.dropbox.com/' } },
+      );
+    } catch (e) {
+      console.log('[乐乐] Dropbox 分享页直链构造失败，回退 CDN 链探测：', e);
+    }
+  }
+  // 回退：直接探测 CDN 临时链的 Content-Disposition 真名；无浏览器头下发（避免 Referer/浏览器 UA 触发 403）
   const realName = await resolveDropboxDownloadName(item.url);
   if (realName) {
     console.log('[乐乐] Dropbox 接管：探测到真实文件名 ' + realName);
   } else {
     console.log('[乐乐] Dropbox 真名探测失败，交由 App 从 content-disposition 解析：', item.url);
   }
-  // 传 undefined 而非 item.filename：后者常是 URL 末段 `file` 占位名
-  return await handleGenericCapture(item, realName || undefined);
+  return await handleGenericCapture(item, realName || undefined, { skipBrowserHeaders: true });
 }
 
 // 自动接管：浏览器开始任何 http(s) 下载时，交由乐乐下载器接管（类似 IDM 体验）。
