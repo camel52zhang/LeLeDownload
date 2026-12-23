@@ -53,6 +53,13 @@ const PLATFORMS: { key: string; label: string; match: (h: string) => boolean }[]
     // 与扩展侧 detectNetdiskPlatform 一致：官方公开分享域 spaces.hightail.com（含子域）。
     match: (h) => h === 'spaces.hightail.com' || h.endsWith('.spaces.hightail.com'),
   },
+  {
+    key: 'dropbox',
+    label: 'Dropbox',
+    // 与扩展侧 detectNetdiskPlatform 一致：dropbox.com 主域及子域（如 www.dropbox.com）。
+    // 不匹配 dropboxusercontent.com（那是 302 后的文件 CDN 地址，不是可粘贴的分享链接）。
+    match: (h) => h === 'dropbox.com' || h.endsWith('.dropbox.com'),
+  },
 ]
 
 function detectPlatform(u: string): { key: string | null; label: string } {
@@ -153,7 +160,7 @@ export function NetdiskPanel({ initialUrl, ensureSaveDir }: NetdiskPanelProps = 
     const p = detectPlatform(url)
     setPlatform(p.label)
     if (!p.key) {
-      setError('暂不支持该链接所属的网盘平台（当前支持：百度 / 阿里 / 夸克 / 123 / 天翼 / 迅雷 / WeTransfer / Hightail）')
+      setError('暂不支持该链接所属的网盘平台（当前支持：百度 / 阿里 / 夸克 / 123 / 天翼 / 迅雷 / WeTransfer / Hightail / Dropbox）')
       return
     }
     setError('')
@@ -208,8 +215,8 @@ export function NetdiskPanel({ initialUrl, ensureSaveDir }: NetdiskPanelProps = 
         <div className="bg-white/70 backdrop-blur rounded-2xl shadow-sm border border-white/40 p-5">
           <h2 className="text-lg font-semibold text-gray-800 mb-1">网盘真实下载地址解析</h2>
           <p className="text-sm text-gray-500 mb-4">
-            粘贴国内网盘分享链接 + 提取码，由已登录对应网盘的浏览器扩展在本地解析出直链后交给下载引擎。
-            cookie 仅在扩展内使用，不会离开你的浏览器。
+            粘贴网盘分享链接 + 提取码（Dropbox / WeTransfer / Hightail 等公开分享无需提取码），
+            由浏览器扩展在本地解析出直链后交给下载引擎。cookie 仅在扩展内使用，不会离开你的浏览器。
           </p>
           <div className="space-y-3">
             <div>
@@ -224,7 +231,7 @@ export function NetdiskPanel({ initialUrl, ensureSaveDir }: NetdiskPanelProps = 
                   setUrl(cleanUrl)
                   if (pwd) setPwd(pwd)
                 }}
-                placeholder="https://pan.baidu.com/s/xxxx 或 https://www.123pan.com/s/xxxx"
+                placeholder="https://pan.baidu.com/s/xxxx 或 https://www.dropbox.com/scl/fi/xxxx/name.zip?rlkey=..."
                 className="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-200"
               />
             </div>
@@ -294,6 +301,7 @@ export function NetdiskPanel({ initialUrl, ensureSaveDir }: NetdiskPanelProps = 
 
         <div className="text-xs text-gray-400 leading-relaxed">
           说明：百度网盘免费账号直链由平台限速（会员账号登录则可满速）；直链具时效性，过期后请重新解析。
+          Dropbox 公开分享无需登录，解析时会把链接里的 dl=0 改写为 dl=1 并读取真实文件名。
           各网盘接口可能随官方变动失效，需更新扩展解析逻辑。
         </div>
       </div>

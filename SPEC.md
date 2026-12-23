@@ -33,7 +33,7 @@ lele_download/
 ## 核心特性
 - ✅ 多线程分片下载（可配线程数/并发/限速）、断点续传、下载队列与历史
 - ✅ 浏览器扩展自动接管（Chrome/Edge/Firefox）：`chrome.downloads.onCreated` → 本机桥接 → App 下载
-- ✅ 网盘解析：百度 / 阿里云盘 / 夸克 / 123 / 天翼 / 迅雷 / WeTransfer / Hightail
+- ✅ 网盘解析：百度 / 阿里云盘 / 夸克 / 123 / 天翼 / 迅雷 / WeTransfer / Hightail / Dropbox
 - ✅ BT / 磁力：添加前取文件清单勾选，只下载选中文件
 - ✅ 文件名 percent 解码与后缀补全（RFC5987 / 动态图片 CDN 等）
 - ✅ 设置：首次下载提示选择保存位置（仅提示一次）、下载完成后打开下载目录、完成通知、开机自启

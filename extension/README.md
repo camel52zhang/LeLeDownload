@@ -69,6 +69,9 @@ App 收到直链  ◀──POST /api/netdisk/resolve/result──  仅回传直�
 | 夸克网盘 | 浏览器已登录 pan.quark.cn |
 | 123 云盘 | 公开分享免登录 |
 | 天翼云盘 | 需配置第三方解析 API Key，见下 |
+| WeTransfer | 公开分享免登录（`we.tl` 短链 / `wetransfer.com/downloads/...`） |
+| Hightail | 公开分享免登录（`spaces.hightail.com/receive/<id>`） |
+| Dropbox | 公开分享免登录（`dropbox.com/scl/fi|fo/...`、`/s/...`）；自动把 `dl=0` 改写为 `dl=1` |
 
 ### 手动配置凭据
 
@@ -97,6 +100,8 @@ extension/
 ├── test-netdisk-resolver.mjs     # 回归测试：平台识别 + 体积格式化
 ├── test-isLikelyFileRequest.mjs  # 回归测试：文件请求判定
 ├── test-wetransfer-oncreated.mjs # 回归测试：WeTransfer 接管
+├── test-hightail.mjs             # 回归测试：Hightail 公开分享解析与接管
+├── test-dropbox.mjs              # 回归测试：Dropbox 公开分享解析（dl 改写 / 真名 / 大小 / 错误形态）
 ├── test-anubis-oncreated.mjs     # 回归测试：Anubis 反爬站点接管（浏览器请求上下文）
 └── icons/                        # 16/48/128 图标
 ```

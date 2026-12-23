@@ -32,6 +32,8 @@ function detectNetdiskPlatform(url) {
     if (h === 'wetransfer.com' || h.endsWith('.wetransfer.com')) return 'wetransfer';
     // Hightail：官方公开分享域（与 background.js 保持一致）
     if (h === 'spaces.hightail.com' || h.endsWith('.spaces.hightail.com')) return 'hightail';
+    // Dropbox：主域 dropbox.com 及子域（与 background.js 保持一致）
+    if (h === 'dropbox.com' || h.endsWith('.dropbox.com')) return 'dropbox';
   } catch (_) { /* ignore */ }
   return null;
 }

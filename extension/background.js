@@ -920,6 +920,9 @@ function detectNetdiskPlatform(url) {
     // Hightail：官方分享域 spaces.hightail.com（/receive/<shareId> 公开分享，无需登录）。
     // 精确匹配主域 + 子域，避免 hightail 相关营销域名误命中。
     if (h === 'spaces.hightail.com' || h.endsWith('.spaces.hightail.com')) return 'hightail';
+    // Dropbox：主域 dropbox.com 及子域（www.dropbox.com 等）。只认 dropbox.com，
+    // 不认 dropboxusercontent.com（那是 302 后的文件 CDN 地址，不是可粘贴的分享链接）。
+    if (h === 'dropbox.com' || h.endsWith('.dropbox.com')) return 'dropbox';
   } catch (_) { /* ignore */ }
   return null;
 }
@@ -3485,6 +3488,153 @@ async function resolveHightail(url, pwd) {
   return { files: files };
 }
 
+// ---------- Dropbox 公开分享解析 ----------
+// 链接形态（2026-12 实测）：
+//   https://www.dropbox.com/scl/fi/<id>/<name>?rlkey=<key>&st=<token>&dl=0   新式单文件
+//   https://www.dropbox.com/s/<id>/<name>?dl=0                               旧式单文件
+//   https://www.dropbox.com/scl/fo/<id>/<hash>/<Folder>?dl=0                 文件夹（dl=1 时打包 zip）
+// 实测关键事实：
+//   - dl=0（或缺失）返回 text/html 分享页，直接下载只会得到 HTML 页面；
+//   - 把 dl 参数改为 1 后自动 302 链路：
+//       www.dropbox.com → dl.dropboxusercontent.com/cd/0/inline/... →
+//       uc*.dl.dropboxusercontent.com/.../file?dl=1 → 200 / 206（支持 Range）；
+//   - 全程无需登录 / cookie（公开分享只要 rlkey 有效即可）；
+//   - 真实文件名（含空格原名）只在跟随重定向后的 Content-Disposition 里：
+//       attachment; filename="PLEATED CUPS CORSET.ai"; filename*=UTF-8''PLEATED%20CUPS%20CORSET.ai
+//   - 大小在 Content-Range（bytes 0-0/44405379）；注意 HEAD 不可靠：实测 HEAD 有时走
+//     /cd/0/get/... 链路返回 chunked + gzip，既没有 Content-Length 也没有总大小；
+//     而 GET + Range: bytes=0-0 稳定返回 206 + Content-Range 总大小 + 真实文件名
+//     （在浏览器 UA 下；curl 之类 UA 会退化成 filename=unspecified，此时路径兜底）。
+// 结论：解析 = 把 dl 改写为 1 + 1 字节 Range GET 探测元信息（读完响应头立刻取消响应体），
+// 直链就用改写后的 dl=1 链接（App 侧 reqwest 自动跟随 302；不返回 uc*.dl.dropboxusercontent.com
+// 的临时地址，避免解析后过段时间下载因临时令牌失效）。
+
+// 可识别的分享路径前缀：新式 /scl/fi/（文件）、/scl/fo/（文件夹）、旧式 /s/、短链 /sh/
+const DROPBOX_SHARE_PATH_RE = /^\/(?:scl\/(?:fi|fo)\/|s\/|sh\/)/i;
+
+function buildDropboxDirectUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || '').trim());
+  } catch (_) {
+    throw new Error('不是有效的 URL：' + rawUrl);
+  }
+  const h = u.hostname.toLowerCase();
+  if (!(h === 'dropbox.com' || h.endsWith('.dropbox.com'))) {
+    throw new Error('不是 Dropbox 链接：' + rawUrl);
+  }
+  if (!DROPBOX_SHARE_PATH_RE.test(u.pathname)) {
+    throw new Error('无法识别的 Dropbox 分享链接（应为 /scl/fi/... 或 /s/... 分享页）：' + rawUrl);
+  }
+  // 保留 rlkey / st 等原有查询参数，只把 dl 改为 1（缺失时 set 会自动追加）
+  u.searchParams.set('dl', '1');
+  return u.toString();
+}
+
+// 解析 Content-Disposition 里的真实文件名：filename*=UTF-8''... 优先，其次 filename="..."
+// 注意过滤 Dropbox 在非浏览器 UA 下返回的占位名 filename=unspecified。
+function parseDropboxFilename(disposition) {
+  if (!disposition) return '';
+  const star = /filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)/i.exec(disposition);
+  if (star) {
+    try {
+      const v = decodeURIComponent(star[1].trim().replace(/^"|"$/g, ''));
+      if (v) return v;
+    } catch (_) { /* 非法编码时回退下面的普通 filename */ }
+  }
+  const plain = /filename\s*=\s*("([^"]+)"|[^;]+)/i.exec(disposition);
+  if (plain) {
+    const v = String(plain[2] !== undefined ? plain[2] : plain[1]).trim();
+    if (v && v.toLowerCase() !== 'unspecified') return v;
+  }
+  return '';
+}
+
+// 从分享链接路径兜底取文件名（HEAD 探测失败/无 Content-Disposition 时用）：
+//   /scl/fi/<id>/PLEATED-CUPS-CORSET.ai → PLEATED-CUPS-CORSET.ai
+//   /scl/fo/<id>/<hash>/<Folder>        → <Folder>.zip（文件夹 dl=1 会打包成 zip）
+function dropboxNameFromUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    const segs = u.pathname.split('/').filter(Boolean);
+    if (!segs.length) return '';
+    let name = decodeURIComponent(segs[segs.length - 1]);
+    if (!name) return '';
+    if (/^\/scl\/fo\//i.test(u.pathname) && !/\.zip$/i.test(name)) name += '.zip';
+    return name;
+  } catch (_) {
+    return '';
+  }
+}
+
+// 从 Content-Range / Content-Length 取文件总字节数
+function parseDropboxSize(contentRange, contentLength) {
+  const m = /bytes\s+\d+-\d+\/(\d+)/i.exec(String(contentRange || ''));
+  const total = m ? Number(m[1]) : Number(contentLength || 0);
+  return Number.isFinite(total) && total > 0 ? total : 0;
+}
+
+// 用 1 字节 Range GET 跟随重定向探测元信息（Content-Disposition 真名 + Content-Range 总大小）。
+// 读完响应头立刻取消响应体，绝不把整个文件拉下来。
+// 不用 HEAD：实测 HEAD 有时走 /cd/0/get/... 链路 → chunked + gzip + 无 Content-Length，
+// 拿不到总大小（甚至拿不到稳定文件名）。
+async function probeDropboxMeta(dlUrl) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  try {
+    const resp = await fetch(dlUrl, {
+      method: 'GET', redirect: 'follow', credentials: 'omit', cache: 'no-store',
+      headers: { Range: 'bytes=0-0' }, signal: controller.signal,
+    });
+    try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch (_) { /* ignore */ }
+    return {
+      status: resp.status,
+      ctype: String((resp.headers && resp.headers.get('content-type')) || '').toLowerCase(),
+      cd: String((resp.headers && resp.headers.get('content-disposition')) || ''),
+      cr: String((resp.headers && resp.headers.get('content-range')) || ''),
+      cl: String((resp.headers && resp.headers.get('content-length')) || ''),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resolveDropbox(url, pwd) {
+  const dlUrl = buildDropboxDirectUrl(url);
+  let meta;
+  try {
+    meta = await probeDropboxMeta(dlUrl);
+  } catch (e) {
+    throw new Error('Dropbox 解析失败（探测下载地址时出错）：' + String((e && e.message) || e));
+  }
+  const st = meta.status;
+  if (st === 404 || st === 410) {
+    throw new Error('Dropbox 分享不存在或已被删除（HTTP ' + st + '）');
+  }
+  if (st === 401 || st === 403) {
+    throw new Error('Dropbox 分享无权访问或链接已失效（HTTP ' + st + '）；若分享设置了访问密码，当前版本暂不支持密码校验');
+  }
+  if (st < 200 || st >= 300) {
+    throw new Error('Dropbox 解析失败：HTTP ' + st);
+  }
+  if (meta.ctype.includes('text/html')) {
+    throw new Error('Dropbox 返回的是网页而不是文件（链接可能已过期、设置了访问密码，或为文件夹预览页无法直接打包）；请确认是公开文件分享链接');
+  }
+  const name = parseDropboxFilename(meta.cd) || dropboxNameFromUrl(url) || 'dropbox-file';
+  const total = parseDropboxSize(meta.cr, meta.cl);
+  const size = total > 0 ? bytesToSize(total) : '';
+  return {
+    files: [{
+      name: name,
+      size: size,
+      // 返回改写后的 dl=1 地址，App 侧 reqwest 自动跟随 302；
+      // 不返回 uc*.dl.dropboxusercontent.com 临时地址，避免解析后令牌过期导致下载失败。
+      url: dlUrl,
+      headers: { 'Referer': 'https://www.dropbox.com/' },
+    }],
+  };
+}
+
 // 分发
 async function resolveNetdisk(req) {
   const platform = detectNetdiskPlatform(req.url) || req.platform;
@@ -3497,6 +3647,7 @@ async function resolveNetdisk(req) {
     case 'tianyi': return await resolveTianyi(req.url, req.pwd);
     case 'wetransfer': return await resolveWeTransfer(req.url, req.pwd);
     case 'hightail': return await resolveHightail(req.url, req.pwd);
+    case 'dropbox': return await resolveDropbox(req.url, req.pwd);
     default: throw new Error('不支持的网盘平台：' + (req.url || ''));
   }
 }

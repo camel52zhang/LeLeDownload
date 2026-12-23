@@ -143,6 +143,18 @@ function App() {
       return (h === 'spaces.hightail.com' || h.endsWith('.spaces.hightail.com')) && /\/receive\//i.test(url)
     } catch { return false }
   }
+  // Dropbox 分享页（dl=0 或未带 dl）直接下载只会拿到 HTML 页面：dl=1 才是文件直链。
+  // 粘到主下载框时同样引导到「网盘解析」标签，由扩展改写 dl=1 并读取真实文件名；
+  // 已经显式带 dl=1 的链接是直链，留在主下载框直接下即可。
+  const isDropboxSharePage = (url: string) => {
+    try {
+      const u = new URL(url.trim())
+      const h = u.hostname.toLowerCase()
+      if (!(h === 'dropbox.com' || h.endsWith('.dropbox.com'))) return false
+      if (!/^\/(?:scl\/(?:fi|fo)\/|s\/|sh\/)/i.test(u.pathname)) return false
+      return u.searchParams.get('dl') !== '1'
+    } catch { return false }
+  }
   // invoke 包超时：librqbit 启动 DHT/UTP listener 偶尔阻塞，前端 30s 后强制断 Promise 让 finally 执行重置按钮
   function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
     return Promise.race([
@@ -202,8 +214,9 @@ function App() {
   async function addDownload(url: string, saveDir?: string) {
     setIsAdding(true)
     try {
-      if (isHightailShare(url)) {
-        // Hightail 分享页不能直接下载：切到网盘解析标签并预填，由扩展解析出真实直链。
+      if (isHightailShare(url) || isDropboxSharePage(url)) {
+        // Hightail 分享页是 SPA；Dropbox dl=0 分享页是 HTML 页面 —— 都不能直接当文件下载：
+        // 切到网盘解析标签并预填，由扩展解析出真实直链。
         setNetdiskInitialUrl(url.trim())
         setActiveTab('netdisk')
         setIsAdding(false)

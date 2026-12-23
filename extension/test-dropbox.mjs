@@ -1,0 +1,276 @@
+// 回归测试：Dropbox 公开分享解析 —— 直接加载 extension/background.js 真实源码。
+//
+// 2026-12 实测链路：
+//   dl=0 → 200 text/html 分享页（直接下载只能得到 HTML）
+//   dl=1 → 302 → dl.dropboxusercontent.com/cd/0/inline/... → 302 → uc*.dl.dropboxusercontent.com/.../file?dl=1
+//        → 200/206，Content-Disposition 带真实文件名（含空格原名），Content-Range 带总大小
+// 因此解析 = 把 dl 改写为 1 + 1 字节 Range GET 探测元信息（HEAD 会走 /cd/0/get/... 链路且
+// 可能 chunked+gzip 无 Content-Length，不可靠）；直链返回改写后的 dl=1 地址。
+//
+// 对 background.js 的 Dropbox 函数做「原样抽取 + new Function 执行」，保证真实源码改动被抓到。
+//
+// 运行： node --test extension/test-dropbox.mjs
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+
+const BG = fs.readFileSync(new URL('./background.js', import.meta.url), 'utf8');
+
+const FN_NAMES = [
+  'detectNetdiskPlatform',
+  'buildDropboxDirectUrl',
+  'parseDropboxFilename',
+  'dropboxNameFromUrl',
+  'parseDropboxSize',
+  'probeDropboxMeta',
+  'resolveDropbox',
+  'bytesToSize',
+];
+
+// ------------------ 工具：从源码切出 function NAME(...) {...} ------------------
+function extractFunction(src, name) {
+  const i = src.indexOf('function ' + name + '(');
+  if (i < 0) throw new Error('background.js 中找不到函数：' + name);
+  const pre = src.slice(Math.max(0, i - 8), i);
+  const isAsync = /(^|\s)async\s+$/.test(pre);
+  const start = isAsync ? i - 'async '.length : i;
+  let depth = 0, seen = false;
+  let k = src.indexOf('{', i);
+  const q = { str: null, tpl: 0, line: false, block: false };
+  // 上一个有效字符（用于区分正则字面量 / 除法：`)`、标识符、`]` 之后是除法，其余视为正则可起始）
+  let prevSig = '(';
+  const canStartRegex = (ch) => ch === '' || !/[A-Za-z0-9_$)\]]/.test(ch);
+  for (; k < src.length; k++) {
+    const c = src[k], p = src[k - 1];
+    if (q.line) { if (c === '\n') q.line = false; continue; }
+    if (q.block) { if (c === '/' && p === '*') q.block = false; continue; }
+    if (q.str) { if (c === q.str && p !== '\\') { q.str = null; prevSig = 'x'; } continue; }
+    if (q.tpl) { if (c === '`' && p !== '\\') { q.tpl = 0; prevSig = 'x'; } continue; }
+    if (c === '/' && src[k + 1] === '/') { q.line = true; continue; }
+    if (c === '/' && src[k + 1] === '*') { q.block = true; continue; }
+    if (c === '/' && canStartRegex(prevSig)) {
+      // 正则字面量：跳过整个 /.../flags，避免其中的引号/括号干扰字符串与花括号计数
+      k++;
+      let inClass = false;
+      for (; k < src.length; k++) {
+        const rc = src[k];
+        if (rc === '\\') { k++; continue; }
+        if (rc === '[') { inClass = true; continue; }
+        if (rc === ']') { inClass = false; continue; }
+        if (rc === '/' && !inClass) break;
+      }
+      prevSig = 'x';
+      continue;
+    }
+    if (c === '"' || c === "'") { q.str = c; continue; }
+    if (c === '`') { q.tpl = 1; continue; }
+    if (c === '{') { depth++; seen = true; prevSig = '{'; }
+    else if (c === '}') { depth--; prevSig = '}'; if (seen && depth === 0) return src.slice(start, k + 1); }
+    else if (!/\s/.test(c)) prevSig = c;
+  }
+  throw new Error('花括号未闭合：' + name);
+}
+
+function loadRealImpl() {
+  const parts = [];
+  for (const c of ['DROPBOX_SHARE_PATH_RE']) {
+    const i = BG.indexOf('const ' + c + ' =');
+    if (i < 0) throw new Error('background.js 中找不到常量：' + c);
+    const e = BG.indexOf('\n', i);
+    parts.push(BG.slice(i, e < 0 ? BG.length : e));
+  }
+  for (const n of FN_NAMES) parts.push(extractFunction(BG, n));
+  parts.push('return {' + FN_NAMES.join(',') + '};');
+  return new Function(parts.join('\n'))();
+}
+const IMPL = loadRealImpl();
+
+// ------------------ fetch 替身 ------------------
+function mkRes(status, headers = {}, body = null) {
+  const map = Object.create(null);
+  for (const [k, v] of Object.entries(headers)) map[k.toLowerCase()] = v;
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => map[String(k).toLowerCase()] ?? null },
+    body: body,
+  };
+}
+
+let lastCalls = [];
+function mockFetch(router) {
+  const calls = [];
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    const o = opts || {};
+    calls.push({ url: u, opts: o });
+    const r = await router(u, o);
+    if (!r) throw new Error('未预期的请求：' + u + ' ' + (o.method || 'GET'));
+    return r;
+  };
+  lastCalls = calls;
+  return calls;
+}
+
+const REAL_URL = 'https://www.dropbox.com/scl/fi/p8sq75jbx1xeuirp1002z/PLEATED-CUPS-CORSET.ai?rlkey=ep7jfyu63v7cdazi162ey52di&st=ltj0t6dv&dl=0';
+const REAL_DIRECT = 'https://www.dropbox.com/scl/fi/p8sq75jbx1xeuirp1002z/PLEATED-CUPS-CORSET.ai?rlkey=ep7jfyu63v7cdazi162ey52di&st=ltj0t6dv&dl=1';
+const REAL_CD = 'attachment; filename="PLEATED CUPS CORSET.ai"; filename*=UTF-8\'\'PLEATED%20CUPS%20CORSET.ai';
+const REAL_SIZE = 44405379;
+
+// ------------------ 平台识别 ------------------
+test('Dropbox 分享链接识别为 dropbox', () => {
+  assert.equal(IMPL.detectNetdiskPlatform(REAL_URL), 'dropbox');
+  assert.equal(IMPL.detectNetdiskPlatform('https://dropbox.com/s/abc/file.zip'), 'dropbox');
+  assert.equal(IMPL.detectNetdiskPlatform('https://www.dropbox.com/scl/fo/abc/folder?dl=0'), 'dropbox');
+});
+
+test('非 Dropbox 主机不得误判', () => {
+  // 302 后的文件 CDN 不是可粘贴的分享链接
+  assert.equal(IMPL.detectNetdiskPlatform('https://uc123.dl.dropboxusercontent.com/cd/0/file?dl=1'), null);
+  // 相似域名不能命中
+  assert.equal(IMPL.detectNetdiskPlatform('https://dropbox.com.evil.com/s/abc'), null);
+  assert.equal(IMPL.detectNetdiskPlatform('https://notdropbox.com/s/abc'), null);
+});
+
+// ------------------ dl 改写 ------------------
+test('buildDropboxDirectUrl 把 dl=0 改写为 dl=1 且保留 rlkey/st', () => {
+  const u = new URL(IMPL.buildDropboxDirectUrl(REAL_URL));
+  assert.equal(u.searchParams.get('dl'), '1');
+  assert.equal(u.searchParams.get('rlkey'), 'ep7jfyu63v7cdazi162ey52di');
+  assert.equal(u.searchParams.get('st'), 'ltj0t6dv');
+  assert.equal(u.pathname, '/scl/fi/p8sq75jbx1xeuirp1002z/PLEATED-CUPS-CORSET.ai');
+});
+
+test('buildDropboxDirectUrl 缺失 dl 时追加 dl=1；dl=2 也改为 1', () => {
+  const noDl = new URL(IMPL.buildDropboxDirectUrl('https://www.dropbox.com/s/abc/file.zip?rlkey=k1'));
+  assert.equal(noDl.searchParams.get('dl'), '1');
+  const d2 = new URL(IMPL.buildDropboxDirectUrl('https://www.dropbox.com/s/abc/file.zip?dl=2'));
+  assert.equal(d2.searchParams.get('dl'), '1');
+});
+
+test('buildDropboxDirectUrl 拒绝非 Dropbox 地址与非分享路径', () => {
+  assert.throws(() => IMPL.buildDropboxDirectUrl('https://pan.baidu.com/s/1abc'), /不是 Dropbox 链接/);
+  assert.throws(() => IMPL.buildDropboxDirectUrl('https://www.dropbox.com/home'), /无法识别的 Dropbox 分享链接/);
+  assert.throws(() => IMPL.buildDropboxDirectUrl('not a url'), /不是有效的 URL/);
+});
+
+// ------------------ 文件名 / 大小解析 ------------------
+test('parseDropboxFilename 优先取 RFC5987 filename*，还原空格原名', () => {
+  assert.equal(IMPL.parseDropboxFilename(REAL_CD), 'PLEATED CUPS CORSET.ai');
+});
+
+test('parseDropboxFilename 回退普通 filename，并过滤 unspecified 占位名', () => {
+  assert.equal(IMPL.parseDropboxFilename('attachment; filename="a b.zip"'), 'a b.zip');
+  assert.equal(IMPL.parseDropboxFilename('attachment; filename=unspecified'), '');
+  assert.equal(IMPL.parseDropboxFilename(''), '');
+  assert.equal(IMPL.parseDropboxFilename(null), '');
+});
+
+test('parseDropboxFilename 非法百分号编码时回退普通 filename', () => {
+  const cd = 'attachment; filename="fallback.zip"; filename*=UTF-8\'\'%E0%A4%A';
+  assert.equal(IMPL.parseDropboxFilename(cd), 'fallback.zip');
+});
+
+test('dropboxNameFromUrl 兜底：路径末段解码；文件夹分享补 .zip', () => {
+  assert.equal(IMPL.dropboxNameFromUrl(REAL_URL), 'PLEATED-CUPS-CORSET.ai');
+  assert.equal(
+    IMPL.dropboxNameFromUrl('https://www.dropbox.com/scl/fi/x/%E6%8A%A5%E5%91%8A.pdf?rlkey=1&dl=0'),
+    '报告.pdf'
+  );
+  assert.equal(
+    IMPL.dropboxNameFromUrl('https://www.dropbox.com/scl/fo/abc/h789/MyFolder?dl=0'),
+    'MyFolder.zip'
+  );
+  assert.equal(
+    IMPL.dropboxNameFromUrl('https://www.dropbox.com/scl/fo/abc/h789/MyFolder.zip?dl=0'),
+    'MyFolder.zip'
+  );
+});
+
+test('parseDropboxSize 优先 Content-Range 总大小，其次 Content-Length', () => {
+  assert.equal(IMPL.parseDropboxSize('bytes 0-0/44405379', '1'), REAL_SIZE);
+  assert.equal(IMPL.parseDropboxSize('', '44405379'), REAL_SIZE);
+  assert.equal(IMPL.parseDropboxSize('', ''), 0);
+  assert.equal(IMPL.parseDropboxSize('bytes 0-0/*', 'x'), 0);
+});
+
+// ------------------ resolveDropbox 全链路 ------------------
+test('resolveDropbox 用 1 字节 Range GET 探测：返回 dl=1 直链、真实名与单位化大小', async () => {
+  let cancelled = false;
+  const calls = mockFetch((u, o) => {
+    assert.equal(o.method, 'GET');
+    assert.equal(o.redirect, 'follow');
+    assert.equal(o.headers.Range, 'bytes=0-0');
+    return mkRes(
+      206,
+      {
+        'content-range': 'bytes 0-0/' + REAL_SIZE,
+        'content-length': '1',
+        'content-disposition': REAL_CD,
+        'content-type': 'application/binary',
+      },
+      { cancel: async () => { cancelled = true; } }
+    );
+  });
+  const out = await IMPL.resolveDropbox(REAL_URL, '');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, REAL_DIRECT);
+  assert.equal(cancelled, true, '探测必须取消 1 字节响应体，避免把文件拉下来');
+  assert.equal(out.files.length, 1);
+  assert.equal(out.files[0].name, 'PLEATED CUPS CORSET.ai');
+  assert.equal(out.files[0].size, '42.35 MB');
+  assert.equal(out.files[0].url, REAL_DIRECT);
+  assert.equal(out.files[0].headers.Referer, 'https://www.dropbox.com/');
+});
+
+test('resolveDropbox 响应体已为空（body=null）时不报错', async () => {
+  mockFetch(() => mkRes(206, {
+    'content-range': 'bytes 0-0/' + REAL_SIZE,
+    'content-disposition': REAL_CD,
+  }, null));
+  const out = await IMPL.resolveDropbox(REAL_URL, '');
+  assert.equal(out.files[0].name, 'PLEATED CUPS CORSET.ai');
+  assert.equal(out.files[0].size, '42.35 MB');
+});
+
+test('resolveDropbox 无 Content-Disposition 时用路径名兜底', async () => {
+  mockFetch(() => mkRes(200, { 'content-type': 'application/json' }));
+  const out = await IMPL.resolveDropbox(REAL_URL, '');
+  assert.equal(out.files[0].name, 'PLEATED-CUPS-CORSET.ai');
+  assert.equal(out.files[0].size, '');
+});
+
+test('resolveDropbox 404/410 报分享不存在或已删除', async () => {
+  mockFetch(() => mkRes(404, {}));
+  await assert.rejects(() => IMPL.resolveDropbox(REAL_URL, ''), /分享不存在或已被删除/);
+  mockFetch(() => mkRes(410, {}));
+  await assert.rejects(() => IMPL.resolveDropbox(REAL_URL, ''), /分享不存在或已被删除/);
+});
+
+test('resolveDropbox 401/403 报无权访问或已失效', async () => {
+  mockFetch(() => mkRes(403, {}));
+  await assert.rejects(() => IMPL.resolveDropbox(REAL_URL, ''), /无权访问或链接已失效/);
+  mockFetch(() => mkRes(401, {}));
+  await assert.rejects(() => IMPL.resolveDropbox(REAL_URL, ''), /无权访问或链接已失效/);
+});
+
+test('resolveDropbox 200 但返回 HTML 页面时明确报错（避免下到 HTML）', async () => {
+  mockFetch(() => mkRes(200, { 'content-type': 'text/html; charset=utf-8' }));
+  await assert.rejects(() => IMPL.resolveDropbox(REAL_URL, ''), /返回的是网页而不是文件/);
+});
+
+test('resolveDropbox 网络异常包装为人话错误', async () => {
+  mockFetch(() => { throw new Error('Failed to fetch'); });
+  await assert.rejects(() => IMPL.resolveDropbox(REAL_URL, ''), /Dropbox 解析失败（探测下载地址时出错）/);
+});
+
+// ------------------ 变异守卫：源码关键片段必须存在 ------------------
+test('[实源] 源码关键契约防变异', () => {
+  assert.ok(BG.includes("case 'dropbox': return await resolveDropbox(req.url, req.pwd);"), 'dispatcher 必须挂载 dropbox');
+  assert.ok(BG.includes("if (h === 'dropbox.com' || h.endsWith('.dropbox.com')) return 'dropbox';"), '平台识别必须精确匹配 dropbox.com 及子域');
+  assert.ok(BG.includes("u.searchParams.set('dl', '1')"), '必须把 dl 参数改写为 1');
+  assert.ok(BG.includes("headers: { Range: 'bytes=0-0' }"), '探测必须用 1 字节 Range GET 拿总大小与真名');
+  assert.ok(BG.includes('resp.body.cancel()'), '探测读完响应头必须取消响应体');
+  assert.ok(BG.includes("if (meta.ctype.includes('text/html'))"), '必须拦截 200 text/html（分享页）');
+});
