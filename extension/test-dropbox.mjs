@@ -25,6 +25,9 @@ const FN_NAMES = [
   'parseDropboxSize',
   'probeDropboxMeta',
   'resolveDropbox',
+  'isDropboxDownloadUrl',
+  'resolveDropboxDownloadName',
+  'handleDropboxCapture',
   'bytesToSize',
 ];
 
@@ -81,6 +84,10 @@ function loadRealImpl() {
     parts.push(BG.slice(i, e < 0 ? BG.length : e));
   }
   for (const n of FN_NAMES) parts.push(extractFunction(BG, n));
+  // handleDropboxCapture 依赖的通用接管在测试里用可替换桩记录参数（item, filename）
+  parts.push('async function handleGenericCapture(item, filename) {'
+    + ' if (globalThis.__captureStub) return await globalThis.__captureStub(item, filename);'
+    + ' return { ok: true }; }');
   parts.push('return {' + FN_NAMES.join(',') + '};');
   return new Function(parts.join('\n'))();
 }
@@ -265,6 +272,76 @@ test('resolveDropbox 网络异常包装为人话错误', async () => {
   await assert.rejects(() => IMPL.resolveDropbox(REAL_URL, ''), /Dropbox 解析失败（探测下载地址时出错）/);
 });
 
+// ------------------ 网页点下载接管（onCreated） ------------------
+const CDN_URL = 'https://uc2c01f0a509403bdbffa04d2249.dl.dropboxusercontent.com/cd/0/get/DOX0/file?_download_id=22137213543080606119252743849015765';
+
+test('isDropboxDownloadUrl 识别 CDN 直链与 dropbox.com 分享链，不误伤相似域', () => {
+  assert.equal(IMPL.isDropboxDownloadUrl(CDN_URL), true);
+  assert.equal(IMPL.isDropboxDownloadUrl(REAL_DIRECT), true);
+  assert.equal(IMPL.isDropboxDownloadUrl('https://dl.dropbox.com/s/abc/file.zip'), true);
+  assert.equal(IMPL.isDropboxDownloadUrl('https://example.com/file'), false);
+  assert.equal(IMPL.isDropboxDownloadUrl('https://dropbox.com.evil.com/file'), false);
+  assert.equal(IMPL.isDropboxDownloadUrl('https://notdropboxusercontent.com/file'), false);
+  assert.equal(IMPL.isDropboxDownloadUrl(''), false);
+});
+
+test('handleDropboxCapture：Range GET 探测到真名后以真名下发（不传 item.filename=file）', async () => {
+  mockFetch((u, o) => {
+    assert.equal(o.method, 'GET');
+    assert.equal(o.headers.Range, 'bytes=0-0');
+    return mkRes(206, {
+      'content-range': 'bytes 0-0/' + REAL_SIZE,
+      'content-disposition': REAL_CD,
+      'content-type': 'application/binary',
+    }, { cancel: async () => {} });
+  });
+  let captured = null;
+  globalThis.__captureStub = async (item, filename) => { captured = filename; return { ok: true }; };
+  const out = await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
+  assert.equal(out.ok, true);
+  assert.equal(captured, 'PLEATED CUPS CORSET.ai');
+});
+
+test('handleDropboxCapture：Range 被拒（403）时 HEAD 兜底仍能拿真名', async () => {
+  const calls = mockFetch((u, o) => {
+    if (o.method === 'GET') return mkRes(403, {});
+    if (o.method === 'HEAD') return mkRes(200, { 'content-disposition': REAL_CD, 'content-type': 'application/json' });
+    return null;
+  });
+  let captured = 'x';
+  globalThis.__captureStub = async (item, filename) => { captured = filename; return { ok: true }; };
+  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
+  assert.equal(calls.length, 2);
+  assert.equal(captured, 'PLEATED CUPS CORSET.ai');
+});
+
+test('handleDropboxCapture：探测全失败时不传占位名 file（交 App 解析 content-disposition）', async () => {
+  mockFetch((u, o) => mkRes(404, {}));
+  let captured = 'x';
+  globalThis.__captureStub = async (item, filename) => { captured = filename; return { ok: true }; };
+  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
+  assert.equal(captured, undefined);
+});
+
+test('handleDropboxCapture：探测网络异常也不崩溃、不传占位名', async () => {
+  mockFetch(() => { throw new Error('network down'); });
+  let captured = 'x';
+  globalThis.__captureStub = async (item, filename) => { captured = filename; return { ok: true }; };
+  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
+  assert.equal(captured, undefined);
+});
+
+test('handleDropboxCapture：filename=unspecified 视为无真名，走兜底', async () => {
+  mockFetch((u, o) => {
+    if (o.method === 'GET') return mkRes(206, { 'content-disposition': 'attachment; filename=unspecified' }, { cancel: async () => {} });
+    return mkRes(200, { 'content-disposition': 'attachment; filename=unspecified' });
+  });
+  let captured = 'x';
+  globalThis.__captureStub = async (item, filename) => { captured = filename; return { ok: true }; };
+  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
+  assert.equal(captured, undefined);
+});
+
 // ------------------ 变异守卫：源码关键片段必须存在 ------------------
 test('[实源] 源码关键契约防变异', () => {
   assert.ok(BG.includes("case 'dropbox': return await resolveDropbox(req.url, req.pwd);"), 'dispatcher 必须挂载 dropbox');
@@ -273,4 +350,7 @@ test('[实源] 源码关键契约防变异', () => {
   assert.ok(BG.includes("headers: { Range: 'bytes=0-0' }"), '探测必须用 1 字节 Range GET 拿总大小与真名');
   assert.ok(BG.includes('resp.body.cancel()'), '探测读完响应头必须取消响应体');
   assert.ok(BG.includes("if (meta.ctype.includes('text/html'))"), '必须拦截 200 text/html（分享页）');
+  assert.ok(BG.includes('if (isDropboxDownloadUrl(item.url))'), 'onCreated 必须挂载 Dropbox 下载接管分支');
+  assert.ok(BG.includes('handleDropboxCapture(item).catch('), 'Dropbox 接管异常必须兜底');
+  assert.ok(BG.includes('handleGenericCapture(item, realName || undefined)'), '探测失败时不得把占位名 file 传给 App');
 });

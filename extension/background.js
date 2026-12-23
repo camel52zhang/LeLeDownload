@@ -593,6 +593,9 @@ async function isAlreadyDownloaded(url) {
 // 通用分支善后：仅 App 确认接收（res.ok）才取消浏览器默认下载并通知；
 // App 离线 / 接管失败 / 放弃接管时保持浏览器原生下载不取消（兜底逻辑与旧版一致）。
 async function handleGenericCapture(item, filename) {
+  // 通知展示用名字：filename 可能被有意置空（如 Dropbox 探测不到真名时不让
+  // Chrome 的占位名 `file` 当显式名传给 App），此时仅用于提示文案，不参与下发。
+  const label = filename || '文件';
   // 去重前置：App 说「这个 URL 已经下完，且文件还在、大小还对得上」→ 取消并擦除
   // 浏览器这次重新发起的下载，也不向 App 下发新任务（否则又会多一份 _001 副本）。
   // 查询失败/超时 → isAlreadyDownloaded 返回 false，完全退回原有接管流程。
@@ -601,7 +604,7 @@ async function handleGenericCapture(item, filename) {
       chrome.downloads.cancel(item.id);
       chrome.downloads.erase({ id: item.id });
     } catch (_) { /* Firefox 部分版本 cancel 行为差异，忽略 */ }
-    notify('该文件已下载过，已跳过：' + filename);
+    notify('该文件已下载过，已跳过：' + label);
     return { ok: true, deduped: true };
   }
   const plan = await planGenericCapture(item);
@@ -614,10 +617,10 @@ async function handleGenericCapture(item, filename) {
       chrome.downloads.cancel(item.id);
       chrome.downloads.erase({ id: item.id });
     } catch (_) { /* Firefox 部分版本 cancel 行为差异，忽略 */ }
-    notify('乐乐下载器已接管：' + filename);
+    notify('乐乐下载器已接管：' + label);
   } else {
     // 未成功（App 离线 / 接管失败）：保持浏览器原生下载，不取消，并明确告知用户便于自诊。
-    notify('乐乐下载器未接收，已保留浏览器下载：' + ((res && res.msg) || '请确认应用已运行'));
+    notify('乐乐下载器未接收，已保留浏览器下载：' + label + '（' + ((res && res.msg) || '请确认应用已运行') + '）');
   }
   return res;
 }
@@ -813,6 +816,74 @@ async function handleHightailCapture(item) {
   return await handleGenericCapture(item, realName);
 }
 
+// Dropbox 网页下载接管（2026-12-23）：网页预览页/文件页点下载时，Chrome 的 onCreated
+// 给出的 item.url 是 CDN 直链（uc*.dl.dropboxusercontent.com/cd/0/get/.../file?_download_id=...），
+// item.filename 往往只是 URL 末段 `file`（无后缀）——透传给 App 会被当成显式文件名，
+// 原样落盘成 `file`（真实事故：44MB 文件下完，任务名/保存名都丢了真名与后缀）。
+// 这里先探测 Content-Disposition 拿真实文件名再走通用接管；探测失败则传空名，
+// 让 App 的 extract_filename 从 content-disposition 解析，绝不透传 `file` 占位名。
+function isDropboxDownloadUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return h === 'dropbox.com' || h.endsWith('.dropbox.com')
+      || h === 'dropboxusercontent.com' || h.endsWith('.dropboxusercontent.com');
+  } catch (_) {
+    return false;
+  }
+}
+
+const dropboxCooldownMap = new Map();
+const DROPBOX_COOLDOWN_MS = 1500;
+function isDropboxCaptureCooling(url) {
+  const now = Date.now();
+  const last = dropboxCooldownMap.get(url) || 0;
+  if (now - last < DROPBOX_COOLDOWN_MS) return true;
+  dropboxCooldownMap.set(url, now);
+  return false;
+}
+
+async function resolveDropboxDownloadName(url) {
+  // 1) 1 字节 Range GET（与网盘解析同一探测，稳定拿 Content-Disposition 真名）
+  try {
+    const meta = await probeDropboxMeta(url);
+    if (meta.status >= 200 && meta.status < 300 && !meta.ctype.includes('text/html')) {
+      const n = parseDropboxFilename(meta.cd);
+      if (n) return n;
+    }
+  } catch (e) {
+    console.log('[乐乐] Dropbox Range 探测真名失败，尝试 HEAD：', e);
+  }
+  // 2) HEAD 跟随重定向兜底（Range 偶发 403 时 HEAD 仍可能返回真名）
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const resp = await fetch(url, {
+        method: 'HEAD', redirect: 'follow', credentials: 'omit', cache: 'no-store', signal: controller.signal,
+      });
+      if (resp.ok) {
+        const n = parseDropboxFilename(String((resp.headers && resp.headers.get('content-disposition')) || ''));
+        if (n) return n;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (_) { /* ignore */ }
+  return '';
+}
+
+async function handleDropboxCapture(item) {
+  const realName = await resolveDropboxDownloadName(item.url);
+  if (realName) {
+    console.log('[乐乐] Dropbox 接管：探测到真实文件名 ' + realName);
+  } else {
+    console.log('[乐乐] Dropbox 真名探测失败，交由 App 从 content-disposition 解析：', item.url);
+  }
+  // 传 undefined 而非 item.filename：后者常是 URL 末段 `file` 占位名
+  return await handleGenericCapture(item, realName || undefined);
+}
+
 // 自动接管：浏览器开始任何 http(s) 下载时，交由乐乐下载器接管（类似 IDM 体验）。
 // 通用分支带浏览器请求上下文（Anubis 反爬站点如维基文库导出必需）；
 // WeTransfer 原生下载（/download/ 代理）额外带浏览器头，确保 App 端能真正下到正确文件。
@@ -847,6 +918,20 @@ chrome.downloads.onCreated.addListener((item) => {
     }
     handleHightailCapture(item).catch((e) => {
       console.log('[乐乐] Hightail 接管异常，保留浏览器下载：', e);
+    });
+    return;
+  }
+
+  // Dropbox 下载直链（CDN /.../file?_download_id=...）：item.filename 常是占位名 `file`，
+  // 先探测 Content-Disposition 真实文件名再走通用接管（含去重冷却）。
+  if (isDropboxDownloadUrl(item.url)) {
+    console.log('[乐乐] 检测到 Dropbox 下载，探测真实文件名后接管：', item.url);
+    if (isDropboxCaptureCooling(item.url)) {
+      console.log('[乐乐] Dropbox 接管冷却中，跳过重复触发：', item.url);
+      return;
+    }
+    handleDropboxCapture(item).catch((e) => {
+      console.log('[乐乐] Dropbox 接管异常，保留浏览器下载：', e);
     });
     return;
   }
