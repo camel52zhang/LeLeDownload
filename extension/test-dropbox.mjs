@@ -274,6 +274,11 @@ test('resolveDropbox 网络异常包装为人话错误', async () => {
   await assert.rejects(() => IMPL.resolveDropbox(REAL_URL, ''), /Dropbox 解析失败（探测下载地址时出错）/);
 });
 
+test('resolveDropbox 连接超时（AbortError）给出需开启代理的可操作提示', async () => {
+  mockFetch(() => { const e = new Error('signal is aborted without reason'); e.name = 'AbortError'; throw e; });
+  await assert.rejects(() => IMPL.resolveDropbox(REAL_URL, ''), /连接超时.*无法直连 Dropbox.*代理/);
+});
+
 // ------------------ 网页点下载接管（onCreated） ------------------
 const CDN_URL = 'https://uc2c01f0a509403bdbffa04d2249.dl.dropboxusercontent.com/cd/0/get/DOX0/file?_download_id=22137213543080606119252743849015765';
 

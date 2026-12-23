@@ -3776,7 +3776,13 @@ async function resolveDropbox(url, pwd) {
   try {
     meta = await probeDropboxMeta(dlUrl);
   } catch (e) {
-    throw new Error('Dropbox 解析失败（探测下载地址时出错）：' + String((e && e.message) || e));
+    const msg = String((e && e.message) || e);
+    // 20s 超时 abort 时浏览器原始报错是 “signal is aborted without reason”，对用户毫无信息量；
+    // 实测中国大陆直连 Dropbox 各域名均超时（DNS 污染 + IP 封锁），这里给出可操作提示。
+    if ((e && e.name === 'AbortError') || /aborted|timeout/i.test(msg)) {
+      throw new Error('Dropbox 解析失败（连接超时）：当前网络无法直连 Dropbox（中国大陆需开启代理/VPN），请开启后重试');
+    }
+    throw new Error('Dropbox 解析失败（探测下载地址时出错）：' + msg);
   }
   const st = meta.status;
   if (st === 404 || st === 410) {
