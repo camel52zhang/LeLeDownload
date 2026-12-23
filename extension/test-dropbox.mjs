@@ -23,6 +23,9 @@ const FN_NAMES = [
   'parseDropboxFilename',
   'dropboxNameFromUrl',
   'parseDropboxSize',
+  'normalizeDropboxRelay',
+  'getDropboxRelay',
+  'wrapDropboxRelay',
   'probeDropboxMeta',
   'resolveDropbox',
   'isDropboxDownloadUrl',
@@ -79,7 +82,7 @@ function extractFunction(src, name) {
 
 function loadRealImpl() {
   const parts = [];
-  for (const c of ['DROPBOX_SHARE_PATH_RE']) {
+  for (const c of ['DROPBOX_SHARE_PATH_RE', 'DROPBOX_RELAY_KEY']) {
     const i = BG.indexOf('const ' + c + ' =');
     if (i < 0) throw new Error('background.js 中找不到常量：' + c);
     const e = BG.indexOf('\n', i);
@@ -430,6 +433,111 @@ test('handleDropboxCapture 回退 CDN：探测全失败/网络异常也不崩溃
   assert.equal(box.calls[0].options.skipBrowserHeaders, true);
 });
 
+// ------------------ 可选：Cloudflare Worker 自建中转 ------------------
+const RELAY = 'https://relay.example.com/';
+function setChromeStorage(values) {
+  setChrome({
+    storage: {
+      local: {
+        get: async (key) => (values && Object.prototype.hasOwnProperty.call(values, key) ? { [key]: values[key] } : {}),
+      },
+    },
+  });
+}
+
+test('normalizeDropboxRelay 只接受 https（或本机 http），拒绝非法值', () => {
+  assert.equal(IMPL.normalizeDropboxRelay('https://relay.example.com/'), 'https://relay.example.com/');
+  assert.equal(IMPL.normalizeDropboxRelay(' https://relay.example.com/?token=abc '), 'https://relay.example.com/?token=abc');
+  assert.equal(IMPL.normalizeDropboxRelay('http://127.0.0.1:8787/'), 'http://127.0.0.1:8787/');
+  assert.equal(IMPL.normalizeDropboxRelay('http://relay.example.com/'), '', '公网必须 https，防止明文');
+  assert.equal(IMPL.normalizeDropboxRelay(''), '');
+  assert.equal(IMPL.normalizeDropboxRelay('not a url'), '');
+  assert.equal(IMPL.normalizeDropboxRelay(null), '');
+});
+
+test('wrapDropboxRelay 编码原地址为 url 参数，并保留 relay 自带 token 参数', () => {
+  const w = IMPL.wrapDropboxRelay(REAL_DIRECT, RELAY);
+  const u = new URL(w);
+  assert.equal(u.origin + u.pathname, 'https://relay.example.com/');
+  assert.equal(u.searchParams.get('url'), REAL_DIRECT, '原始地址必须完整编码进 url 参数');
+  const wt = IMPL.wrapDropboxRelay(REAL_DIRECT, 'https://relay.example.com/?token=secret');
+  const ut = new URL(wt);
+  assert.equal(ut.searchParams.get('token'), 'secret');
+  assert.equal(ut.searchParams.get('url'), REAL_DIRECT);
+  assert.equal(IMPL.wrapDropboxRelay(REAL_DIRECT, ''), REAL_DIRECT, '未配置中转时原样返回');
+});
+
+test('resolveDropbox 配置中转后：探测与返回地址均走 relay（?url=dl=1），不带 Referer 头', async () => {
+  setChromeStorage({ dropbox_relay: RELAY });
+  const calls = mockFetch((u) => {
+    const pu = new URL(u);
+    assert.equal(pu.origin + pu.pathname, 'https://relay.example.com/');
+    assert.equal(pu.searchParams.get('url'), REAL_DIRECT);
+    return mkRes(206, {
+      'content-range': 'bytes 0-0/' + REAL_SIZE,
+      'content-disposition': REAL_CD,
+      'content-type': 'application/binary',
+    }, { cancel: async () => {} });
+  });
+  const out = await IMPL.resolveDropbox(REAL_URL, '');
+  setChrome(undefined);
+  assert.equal(calls.length, 1);
+  const f = out.files[0];
+  assert.equal(f.name, 'PLEATED CUPS CORSET.ai');
+  assert.equal(f.size, '42.35 MB');
+  const fu = new URL(f.url);
+  assert.equal(fu.origin + fu.pathname, 'https://relay.example.com/');
+  assert.equal(fu.searchParams.get('url'), REAL_DIRECT, '交给 App 的下载地址也应走 relay');
+  assert.deepEqual(f.headers, {}, '走 relay 时不带 Referer');
+});
+
+test('resolveDropbox 未配置中转：行为保持不变（直连 dl=1，带 Referer）', async () => {
+  setChromeStorage({});
+  mockFetch((u) => {
+    assert.equal(u, REAL_DIRECT);
+    return mkRes(206, { 'content-range': 'bytes 0-0/' + REAL_SIZE, 'content-disposition': REAL_CD }, { cancel: async () => {} });
+  });
+  const out = await IMPL.resolveDropbox(REAL_URL, '');
+  setChrome(undefined);
+  assert.equal(out.files[0].url, REAL_DIRECT);
+  assert.equal(out.files[0].headers.Referer, 'https://www.dropbox.com/');
+});
+
+test('handleDropboxCapture 配置中转：分享页链路交给 App 的是 relay 地址', async () => {
+  setChromeStorage({ dropbox_relay: RELAY });
+  mockFetch((u) => {
+    const pu = new URL(u);
+    assert.equal(pu.searchParams.get('url'), REAL_DIRECT);
+    return mkRes(206, { 'content-range': 'bytes 0-0/' + REAL_SIZE, 'content-disposition': REAL_CD }, { cancel: async () => {} });
+  });
+  const box = captureStub();
+  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file', referrer: REAL_URL });
+  setChrome(undefined);
+  const capUrl = new URL(box.calls[0].item.url);
+  assert.equal(capUrl.origin + capUrl.pathname, 'https://relay.example.com/');
+  assert.equal(capUrl.searchParams.get('url'), REAL_DIRECT);
+  assert.equal(box.calls[0].filename, 'PLEATED CUPS CORSET.ai');
+});
+
+test('handleDropboxCapture 配置中转：CDN 回退探测与下发也包进 relay', async () => {
+  setChromeStorage({ dropbox_relay: RELAY });
+  mockFetch((u, o) => {
+    const pu = new URL(u);
+    assert.equal(pu.origin + pu.pathname, 'https://relay.example.com/');
+    assert.equal(pu.searchParams.get('url'), CDN_URL);
+    assert.equal(o.method, 'GET');
+    return mkRes(200, { 'content-disposition': REAL_CD }, { cancel: async () => {} });
+  });
+  const box = captureStub();
+  await IMPL.handleDropboxCapture({ url: CDN_URL, filename: 'file' });
+  setChrome(undefined);
+  const capUrl = new URL(box.calls[0].item.url);
+  assert.equal(capUrl.origin + capUrl.pathname, 'https://relay.example.com/');
+  assert.equal(capUrl.searchParams.get('url'), CDN_URL);
+  assert.equal(box.calls[0].filename, 'PLEATED CUPS CORSET.ai');
+  assert.equal(box.calls[0].options.skipBrowserHeaders, true);
+});
+
 // ------------------ 变异守卫：源码关键片段必须存在 ------------------
 test('[实源] 源码关键契约防变异', () => {
   assert.ok(BG.includes("case 'dropbox': return await resolveDropbox(req.url, req.pwd);"), 'dispatcher 必须挂载 dropbox');
@@ -443,4 +551,6 @@ test('[实源] 源码关键契约防变异', () => {
   assert.ok(BG.includes('resolveDropbox(sharePage, \'\')'), 'Dropbox 接管应优先用分享页走 resolveDropbox');
   assert.ok(BG.includes('{ skipBrowserHeaders: true }'), 'CDN 回退不得下发浏览器头（避免 403）');
   assert.ok(BG.includes('referrerPolicy: \'no-referrer\''), 'CDN 探测不得带 Referer（避免 403）');
+  assert.ok(BG.includes("const DROPBOX_RELAY_KEY = 'dropbox_relay'"), '必须支持 dropbox_relay 中转配置');
+  assert.ok(BG.includes('u.searchParams.set(\'url\', String(url))'), '中转地址必须把原地址编码进 url 参数');
 });

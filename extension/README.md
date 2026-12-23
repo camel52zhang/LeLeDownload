@@ -80,6 +80,9 @@ App 收到直链  ◀──POST /api/netdisk/resolve/result──  仅回传直�
 ```js
 chrome.storage.local.set({ aliyun_refresh_token: '你的refresh_token' })
 chrome.storage.local.set({ tianyi_api_key: '你的52api.cn apikey' })
+
+// Dropbox 自建中转（可选，见 docs/dropbox-relay.md；配置后探测与下载都走中转，免 VPN）
+chrome.storage.local.set({ dropbox_relay: 'https://relay.你的域名.com/' })
 ```
 
 ### 轮询与休眠

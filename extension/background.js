@@ -949,25 +949,32 @@ async function handleDropboxCapture(item) {
     }
     // resolveDropbox 探测失败时仍用改写后的 dl=1 直链（长期有效），名字用路径末段兜底
     try {
-      const directUrl = buildDropboxDirectUrl(sharePage);
+      const relay = await getDropboxRelay();
+      const directUrl = wrapDropboxRelay(buildDropboxDirectUrl(sharePage), relay);
       const name = dropboxNameFromUrl(sharePage) || undefined;
       return await handleGenericCapture(
         Object.assign({}, item, { url: directUrl }),
         name,
-        { headers: { 'Referer': 'https://www.dropbox.com/' } },
+        { headers: relay ? {} : { 'Referer': 'https://www.dropbox.com/' } },
       );
     } catch (e) {
       console.log('[乐乐] Dropbox 分享页直链构造失败，回退 CDN 链探测：', e);
     }
   }
   // 回退：直接探测 CDN 临时链的 Content-Disposition 真名；无浏览器头下发（避免 Referer/浏览器 UA 触发 403）
-  const realName = await resolveDropboxDownloadName(item.url);
+  const relay = await getDropboxRelay();
+  const targetUrl = wrapDropboxRelay(item.url, relay);
+  const realName = await resolveDropboxDownloadName(targetUrl);
   if (realName) {
     console.log('[乐乐] Dropbox 接管：探测到真实文件名 ' + realName);
   } else {
     console.log('[乐乐] Dropbox 真名探测失败，交由 App 从 content-disposition 解析：', item.url);
   }
-  return await handleGenericCapture(item, realName || undefined, { skipBrowserHeaders: true });
+  return await handleGenericCapture(
+    targetUrl === item.url ? item : Object.assign({}, item, { url: targetUrl }),
+    realName || undefined,
+    { skipBrowserHeaders: true },
+  );
 }
 
 // 自动接管：浏览器开始任何 http(s) 下载时，交由乐乐下载器接管（类似 IDM 体验）。
@@ -3745,6 +3752,51 @@ function parseDropboxSize(contentRange, contentLength) {
   return Number.isFinite(total) && total > 0 ? total : 0;
 }
 
+// ---- 可选：Cloudflare Worker 自建中转 ----
+// 中国大陆直连 Dropbox 会被 DNS 污染 + IP 阻断（必超时），可在 Cloudflare 部署 docs/dropbox-relay-worker.js，
+// 然后在扩展 Service Worker 控制台执行：
+//   chrome.storage.local.set({ dropbox_relay: 'https://relay.example.com/' })
+// 启用后：解析探测与交给 App 的下载地址都改写为 <relay>?url=<encodeURIComponent(原地址)>，
+// Worker 在海外跟随 302、透传 Range 并流式回传（保留 Content-Disposition / Content-Range）。
+// 未配置时行为与原来完全一致。relay 地址自带 query（如 ?token=xxx）会被保留。
+const DROPBOX_RELAY_KEY = 'dropbox_relay';
+
+function normalizeDropboxRelay(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    const local = /^(localhost|127\.0\.0\.1)$/i.test(u.hostname);
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) return '';
+    return u.toString();
+  } catch (_) {
+    return '';
+  }
+}
+
+async function getDropboxRelay() {
+  try {
+    if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) return '';
+    const got = await chrome.storage.local.get(DROPBOX_RELAY_KEY);
+    return normalizeDropboxRelay(got && got[DROPBOX_RELAY_KEY]);
+  } catch (_) {
+    return '';
+  }
+}
+
+// 把 Dropbox 原始地址包进中转：<relay>?url=<encoded>（relay 已有 query 则合并）
+function wrapDropboxRelay(url, relay) {
+  const base = normalizeDropboxRelay(relay);
+  if (!base) return url;
+  try {
+    const u = new URL(base);
+    u.searchParams.set('url', String(url));
+    return u.toString();
+  } catch (_) {
+    return url;
+  }
+}
+
 // 用 1 字节 Range GET 跟随重定向探测元信息（Content-Disposition 真名 + Content-Range 总大小）。
 // 读完响应头立刻取消响应体，绝不把整个文件拉下来。
 // 不用 HEAD：实测 HEAD 有时走 /cd/0/get/... 链路 → chunked + gzip + 无 Content-Length，
@@ -3772,15 +3824,17 @@ async function probeDropboxMeta(dlUrl) {
 
 async function resolveDropbox(url, pwd) {
   const dlUrl = buildDropboxDirectUrl(url);
+  const relay = await getDropboxRelay();
+  const fetchUrl = wrapDropboxRelay(dlUrl, relay);
   let meta;
   try {
-    meta = await probeDropboxMeta(dlUrl);
+    meta = await probeDropboxMeta(fetchUrl);
   } catch (e) {
     const msg = String((e && e.message) || e);
     // 20s 超时 abort 时浏览器原始报错是 “signal is aborted without reason”，对用户毫无信息量；
     // 实测中国大陆直连 Dropbox 各域名均超时（DNS 污染 + IP 封锁），这里给出可操作提示。
     if ((e && e.name === 'AbortError') || /aborted|timeout/i.test(msg)) {
-      throw new Error('Dropbox 解析失败（连接超时）：当前网络无法直连 Dropbox（中国大陆需开启代理/VPN），请开启后重试');
+      throw new Error('Dropbox 解析失败（连接超时）：当前网络无法直连 Dropbox（中国大陆需开启代理/VPN 或配置中转），请检查网络后重试');
     }
     throw new Error('Dropbox 解析失败（探测下载地址时出错）：' + msg);
   }
@@ -3806,8 +3860,10 @@ async function resolveDropbox(url, pwd) {
       size: size,
       // 返回改写后的 dl=1 地址，App 侧 reqwest 自动跟随 302；
       // 不返回 uc*.dl.dropboxusercontent.com 临时地址，避免解析后令牌过期导致下载失败。
-      url: dlUrl,
-      headers: { 'Referer': 'https://www.dropbox.com/' },
+      // 配置了中转时返回 <relay>?url=<dl=1>，App 的 Range 分片请求由 Worker 透传。
+      url: fetchUrl,
+      // 走中转时无需再带 Referer（Worker 会忽略浏览器头并用原生 UA 访问 Dropbox）
+      headers: relay ? {} : { 'Referer': 'https://www.dropbox.com/' },
     }],
   };
 }
