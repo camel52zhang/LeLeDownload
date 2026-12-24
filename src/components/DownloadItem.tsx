@@ -40,6 +40,8 @@ export function DownloadItem({ task, onPause, onResume, onCancel, onRemove }: Do
         await invoke('open_folder', { filePath: task.save_path })
       } catch (err) {
         console.error('开目录失败:', err)
+        // 之前只打 console，用户点击后毫无反馈；把后端返回的错误（文件夹不存在/无法启动资源管理器等）明确告知
+        alert('打开目录失败：' + String(err))
       }
     }
   }

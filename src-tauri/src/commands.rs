@@ -384,15 +384,70 @@ pub fn open_devtools(window: tauri::WebviewWindow) {
     window.open_devtools();
 }
 
+// Windows：用 ShellExecuteW 打开目录（等价资源管理器双击），失败再回退 explorer.exe。
+// 注意：不要给 explorer.exe 的 spawn 加 CREATE_NO_WINDOW —— 实测在部分环境下
+// CreateProcess 会返回 os error 50（「不支持该请求」），导致点「开目录」和下载完成后
+// 自动打开目录都静默失败（v26.12.2304 用户日志实录）。explorer 是 GUI 程序，本身不会闪黑框。
+#[cfg(windows)]
+fn open_directory_native(folder: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> *mut core::ffi::c_void;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let verb = wide("open");
+    let target = wide(folder);
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if (ret as isize) > 32 {
+        tracing::info!("Explorer launched for folder (ShellExecuteW): {}", folder);
+        return Ok(());
+    }
+    tracing::warn!("ShellExecuteW 打开目录返回 {}，回退 explorer.exe：{}", ret as isize, folder);
+
+    match std::process::Command::new("explorer.exe").arg(folder).spawn() {
+        Ok(_child) => {
+            tracing::info!("Explorer launched for folder: {}", folder);
+            Ok(())
+        }
+        Err(e) => {
+            let msg = format!("无法启动资源管理器: {}", e);
+            tracing::error!("{}", msg);
+            Err(msg)
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn open_folder(file_path: String) -> Result<(), String> {
     use std::path::Path;
-    use std::process::Command;
 
     tracing::info!("open_folder called with: {}", file_path);
 
     // 基础校验：仅拒绝明显的路径穿越，避免打开非预期目录。
-    // 注意：下方使用 Command::new("explorer.exe").arg(&folder)（非 shell），
+    // 注意：实际打开走 ShellExecuteW / explorer.exe 直接传参（非 shell），
     // 不存在命令注入风险，因此无需拒绝 ( ) $ ` 等合法出现在路径中的字符
     // （例如 "Program Files (x86)"）。
     if file_path.contains("..") {
@@ -410,43 +465,21 @@ pub async fn open_folder(file_path: String) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
         // 先校验目标文件夹是否真实存在，给出比 explorer 弹窗更友好的错误。
         if !Path::new(&folder).is_dir() {
             let msg = format!("文件夹不存在或不是目录: {}", folder);
             tracing::error!("{}", msg);
             return Err(msg);
         }
-
-        // 关键修复：explorer.exe 是 GUI 程序，退出码不可靠（成功时也可能返回非 0），
-        // 且不会向 stderr/stdout 输出任何信息。旧实现用 .output() 读取退出码并判定
-        // 失败，导致每次打开文件夹都误报 "Explorer error:"（日志中空 stderr 即为佐证）。
-        // 改用 spawn 启动（不等待、不读退出码），仅当进程无法启动（如 explorer 不在
-        // PATH）时才视为真实错误；CREATE_NO_WINDOW 避免闪现黑框。
-        match Command::new("explorer.exe")
-            .arg(&folder)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-        {
-            Ok(_child) => {
-                tracing::info!("Explorer launched for folder: {}", folder);
-            }
-            Err(e) => {
-                let msg = format!("无法启动资源管理器: {}", e);
-                tracing::error!("{}", msg);
-                return Err(msg);
-            }
-        }
+        open_directory_native(&folder)?;
     }
 
     #[cfg(not(windows))]
     {
         #[cfg(target_os = "macos")]
-        Command::new("open").arg(&folder).spawn().ok();
+        std::process::Command::new("open").arg(&folder).spawn().ok();
         #[cfg(target_os = "linux")]
-        Command::new("xdg-open").arg(&folder).spawn().ok();
+        std::process::Command::new("xdg-open").arg(&folder).spawn().ok();
     }
 
     Ok(())
@@ -459,13 +492,12 @@ pub fn open_extension_folder(app: tauri::AppHandle) -> Result<(), String> {
     let ext_dir = res.join("extension");
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        std::process::Command::new("explorer.exe")
-            .arg(&ext_dir)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("打开文件夹失败: {}", e))?;
+        let folder = ext_dir.to_string_lossy().to_string();
+        let msg = format!("打开文件夹失败: 目录不存在: {}", folder);
+        if !ext_dir.is_dir() {
+            return Err(msg);
+        }
+        open_directory_native(&folder)?;
     }
     #[cfg(not(windows))]
     {

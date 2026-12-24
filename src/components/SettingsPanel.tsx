@@ -209,7 +209,7 @@ export function SettingsPanel({ isOpen, onClose, onSave }: SettingsPanelProps) {
                   <li>打开右上角「开发者模式」开关</li>
                   <li>点击「加载已解压的扩展程序」，选择下方按钮打开的 <code className="bg-gray-100 px-1 rounded">extension</code> 文件夹</li>
                 </ol>
-                <button onClick={() => invoke('open_extension_folder').catch(console.error)} className="mt-3 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm rounded-lg flex items-center gap-2">
+                <button onClick={() => invoke('open_extension_folder').catch((err) => { console.error('打开扩展文件夹失败:', err); alert('打开扩展文件夹失败：' + String(err)) })} className="mt-3 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm rounded-lg flex items-center gap-2">
                   <FolderOpen className="w-4 h-4" /> 打开扩展文件夹
                 </button>
               </div>

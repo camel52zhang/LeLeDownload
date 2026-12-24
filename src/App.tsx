@@ -69,12 +69,21 @@ function App() {
       // 否则用当前时刻（RFC3339，与后端格式一致）兜底，保证本次会话内完成项也能显示时间。
       setTasks(prev => prev.map(task => task.id === id ? { ...task, status: 'completed', progress: 100, completed_at: task.completed_at || new Date().toISOString() } : task))
       if (!completedTask) return
+      // 下载完成时从数据库回读一次完整任务，补全 total_size / downloaded_size / save_path 等字段：
+      // 秒完成（单线程小文件）时进度事件可能没来得及刷新，前端会残留创建时的 0 B。
+      let freshTask: DownloadTask | null = null
+      try {
+        freshTask = await invoke<DownloadTask>('get_download', { id })
+        if (freshTask) {
+          setTasks(prev => prev.map(task => task.id === id ? { ...task, ...freshTask } : task))
+        }
+      } catch (e) { console.error('刷新完成任务失败:', e) }
       const settings = parseStoredSettings(localStorage.getItem('settings'))
       if (shouldAutoOpenFolder(settings)) {
         // 按**父目录**去重：同一目录在一批任务里只自动打开一次。
         // 键必须是父目录而不是 save_path 全路径，否则同目录下不同文件仍会各弹一次。
         try {
-          const task = await invoke<DownloadTask>('get_download', { id })
+          const task = freshTask || await invoke<DownloadTask>('get_download', { id })
           if (task?.save_path) {
             // 去重键做大小写与分隔符归一：Windows 路径大小写不敏感、\ 与 / 等价，
             // 而 localStorage 与 settings.json 两处存储一旦失去同步（大小写/分隔符不同），
