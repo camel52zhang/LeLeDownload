@@ -621,6 +621,29 @@ impl RateLimiter {
     }
 }
 
+/// 按**调用当时**的系统代理设置新建 HTTP 客户端。
+///
+/// 为什么不能缓存 `reqwest::Client`（2026-12-25 实测事故）：
+/// reqwest 0.12 默认开启 `system-proxy` 特性，它在 **Client 构建那一刻**读一次
+/// Windows 注册表 `Internet Settings`（`ProxyEnable`/`ProxyServer`）并固化进该 Client。
+/// 用户在 App 启动时开着 VPN/代理（系统代理指向 `127.0.0.1:10808`），随后关掉代理软件，
+/// 旧 Client 仍会一直往已无人监听的 10808 发请求 → 所有下载都报
+/// `error sending request for url (...)`（netstat 实测 SYN_SENT 到 127.0.0.1:10808，
+/// 约 4 秒 SYN 重试后失败），而浏览器/curl 都正常。
+/// 因此改为每个下载任务 / 探测按当下系统代理状态新建 Client，与浏览器行为一致：
+/// 关掉代理后立即直连，开启代理后新任务自动走代理。
+fn new_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent("LeLe-Download/1.0")
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .no_gzip()
+        .no_deflate()
+        .no_brotli()
+        .build()
+        .unwrap_or_default()
+}
+
 pub struct DownloadManager {
     tasks: Arc<TokioRwLock<HashMap<String, DownloadTask>>>,
     cancel_flags: Arc<TokioRwLock<HashMap<String, Arc<AtomicBool>>>>,
@@ -632,7 +655,7 @@ pub struct DownloadManager {
     // 共享限速值（字节/秒，0=不限速）：所有进行中下载的限速器引用同一份，
     // 设置变更时实时更新，使"下载中改限速"也能立即生效。
     speed_limit_bps: Arc<AtomicU64>,
-    client: reqwest::Client,
+    // 不再缓存 reqwest::Client：见 new_http_client() 注释（系统代理快照会过期）。
     // 并发控制：当前活跃下载数 + 等待通知（可在设置中动态调整上限）
     active_count: Arc<AtomicUsize>,
     concurrency_notify: Arc<tokio::sync::Notify>,
@@ -785,15 +808,6 @@ impl DownloadManager {
             db: Some(db),
             config: Arc::new(TokioRwLock::new(config.clone())),
             speed_limit_bps: Arc::new(AtomicU64::new(0)),
-            client: reqwest::Client::builder()
-                .user_agent("LeLe-Download/1.0")
-                .connect_timeout(Duration::from_secs(15))
-                .read_timeout(Duration::from_secs(60))
-                .no_gzip()
-                .no_deflate()
-                .no_brotli()
-                .build()
-                .unwrap_or_default(),
             active_count: Arc::new(AtomicUsize::new(0)),
             concurrency_notify: Arc::new(tokio::sync::Notify::new()),
         })
@@ -870,7 +884,7 @@ impl DownloadManager {
             .map(|m| m.len())
             .filter(|n| *n > 0);
         if should_probe_remote_for_skip(existing_len, &url) {
-            let remote_total = Self::probe_total_len(&self.client, &url, &headers).await;
+            let remote_total = Self::probe_total_len(&new_http_client(), &url, &headers).await;
             if should_skip_existing(existing_len, remote_total) {
                 // 两者都已知且相等（should_skip_existing 的语义），这里取本地长度即可。
                 let size = existing_len.unwrap_or(0);
@@ -979,7 +993,7 @@ impl DownloadManager {
             self.tasks.clone(),
             self.app_handle.clone(),
             self.config.clone(),
-            self.client.clone(),
+            new_http_client(),
             self.active_count.clone(),
             self.concurrency_notify.clone(),
             self.speed_limit_bps.clone(),
@@ -1017,7 +1031,6 @@ impl DownloadManager {
             concurrency_notify.notify_one();
 
             if let Err(e) = result {
-                tracing::error!("Download failed: {}", e);
                 // 把「发送请求 / 连接」阶段的 reqwest 英文错误翻译成中文并标注为服务端问题，
                 // 避免用户误以为是下载器坏了。
                 // reqwest 的底层原因只存在于 source() 链中，需先拼接整条链再分类；
@@ -1031,6 +1044,13 @@ impl DownloadManager {
                 } else {
                     top.clone()
                 };
+                // 日志同时写完整链（含 source）：2026-12-25 排查「error sending request」时
+                // 只打外壳导致定位耗时，底层 os error / proxy 信息全被吞掉。
+                if full != top {
+                    tracing::error!("Download failed: {} | detail: {}", top, full);
+                } else {
+                    tracing::error!("Download failed: {}", top);
+                }
                 let err_msg = finalize_download_error(&top, &full);
                 mark_failed_and_persist(&tasks, &db, &task_id, err_msg.clone()).await;
                 let _ = app_handle.emit("download-failed", (&task_id, err_msg));
@@ -1981,10 +2001,11 @@ impl DownloadManager {
         url: &str,
         headers: &Option<HashMap<String, String>>,
     ) -> (Option<String>, Option<String>) {
-        let response = match with_headers(self.client.head(url), headers).send().await {
+        let client = new_http_client();
+        let response = match with_headers(client.head(url), headers).send().await {
             Ok(r) if r.status().is_success() => r,
             _ => {
-                match with_headers(self.client.get(url).header("Range", "bytes=0-0"), headers)
+                match with_headers(client.get(url).header("Range", "bytes=0-0"), headers)
                     .send()
                     .await
                 {
@@ -2050,6 +2071,8 @@ fn classify_download_error(msg: &str) -> String {
         || m.contains("nxdomain")
         || m.contains("无法解析")
         || m.contains("不知道这样的主机")
+        || m.contains("os error 11001")
+        || m.contains("os error 11004")
     {
         format!(
             "域名解析失败：域名不存在或已下线——服务端问题，与下载器无关；请确认链接或向资源方索取新地址（原始错误: {msg}）"
@@ -2062,15 +2085,39 @@ fn classify_download_error(msg: &str) -> String {
         || m.contains("handshake")
     {
         format!("TLS/证书校验失败——服务端证书与域名不匹配或已过期，服务端问题（原始错误: {msg}）")
-    } else if m.contains("timed out") || m.contains("timeout") {
+    } else if m.contains("timed out")
+        || m.contains("timeout")
+        || m.contains("os error 10060")
+        || m.contains("连接尝试失败")
+        || m.contains("没有正确答复")
+    {
+        // 中文 Windows 的 socket 错误文案是本地化的（没有 "timed out" 字样），
+        // 必须靠 WSA 错误码（10060=WSAETIMEDOUT）识别，否则会回落成英文外壳。
         format!("连接超时——服务器无响应（原始错误: {msg}）")
-    } else if m.contains("refused") {
-        format!("连接被拒绝——服务器端口未开放（原始错误: {msg}）")
+    } else if m.contains("refused")
+        || m.contains("os error 10061")
+        || m.contains("积极拒绝")
+    {
+        format!("连接被拒绝——服务器端口未开放；若开启了 VPN/代理软件，请确认代理正在运行，或关闭系统代理后重试（原始错误: {msg}）")
     } else if m.contains("connection reset")
         || m.contains("broken pipe")
         || m.contains("connection closed")
+        || m.contains("os error 10054")
+        || m.contains("os error 10053")
+        || m.contains("强迫关闭")
+        || m.contains("强制关闭")
+        || m.contains("中止了一个已建立")
     {
         format!("连接被重置——服务器中断了连接（原始错误: {msg}）")
+    } else if m.contains("os error 10051")
+        || m.contains("os error 10065")
+        || m.contains("os error 10064")
+        || m.contains("network is unreachable")
+        || m.contains("network unreachable")
+        || m.contains("网络不可达")
+        || m.contains("network is down")
+    {
+        format!("网络不可达——当前网络未连通或系统代理（VPN/代理软件）不可用，请检查网络后重试（原始错误: {msg}）")
     } else {
         msg.to_string()
     }
@@ -3328,6 +3375,38 @@ mod tests {
         }
 
         #[test]
+        fn test_classify_download_error_chinese_windows_socket_text() {
+            // 中文 Windows 的 socket 错误是本地化的，没有英文关键词；必须靠 WSA 错误码识别。
+            // 2026-12-25 实测：系统代理 127.0.0.1:10808 已关闭，reqwest 连接失败后
+            // classify 未命中，UI 只显示英文外壳 error sending request for url (...)。
+            let top = "error sending request for url (https://download.wetransfer.com/x)";
+            let refused = format!(
+                "{top}: client error (Connect): tcp connect error: 由于目标计算机积极拒绝，无法连接。 (os error 10061)"
+            );
+            let out = finalize_download_error(top, &refused);
+            assert!(out.starts_with("连接被拒绝"), "实际输出: {out}");
+            assert!(out.contains("代理"), "应提示检查 VPN/代理: {out}");
+
+            let timeout = format!(
+                "{top}: client error (Connect): tcp connect error: 由于连接方在一段时间后没有正确答复或连接的主机没有反应，连接尝试失败。 (os error 10060)"
+            );
+            let out2 = finalize_download_error(top, &timeout);
+            assert!(out2.starts_with("连接超时"), "实际输出: {out2}");
+
+            let reset = format!(
+                "{top}: 远程主机强迫关闭了一个现有的连接。 (os error 10054)"
+            );
+            let out3 = finalize_download_error(top, &reset);
+            assert!(out3.starts_with("连接被重置"), "实际输出: {out3}");
+
+            let unreachable = format!(
+                "{top}: client error (Connect): tcp connect error: 由于网络不可达，无法连接。 (os error 10051)"
+            );
+            let out4 = finalize_download_error(top, &unreachable);
+            assert!(out4.starts_with("网络不可达"), "实际输出: {out4}");
+        }
+
+        #[test]
         fn test_classify_download_error_passthrough() {
             // 非连接类错误（如 HTTP 4xx/5xx）未命中分类，回落到只有外壳的 top，
             // 不把内部 source 链暴露给用户
@@ -3366,14 +3445,3 @@ mod tests {
             assert!(!out.contains("hyper error"), "内部链不得泄露给用户: {out}");
         }
     }
-
-
-
-
-
-
-
-
-
-
-
