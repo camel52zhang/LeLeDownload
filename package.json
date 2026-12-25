@@ -13,6 +13,7 @@
     "build:win": "node scripts/build-installer.mjs",
     "tauri:start": "tauri start",
     "test": "vitest run",
+    "cargo:test": "node scripts/run-cargo-hidden.mjs test --release",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
