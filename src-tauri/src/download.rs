@@ -984,6 +984,8 @@ impl DownloadManager {
             let mut tasks = self.tasks.write().await;
             if let Some(t) = tasks.get_mut(&task_id) {
                 t.status = DownloadStatus::Downloading;
+                // 重试/续传开始时清掉上次失败的错误文案（避免“正在下载还挂着旧错误”）
+                t.error = None;
             }
         }
 
@@ -1853,7 +1855,7 @@ impl DownloadManager {
     pub async fn restore_task(&self, mut task: DownloadTask) {
         if normalize_restored_status(&mut task) {
             tracing::warn!(
-                "restore_task 收到非终态任务 {}（调用方应先在启动处归一），已强制置为 failed",
+                "restore_task 收到需归一的任务 {}（调用方应先在启动处归一），已按规则修正状态/清理旧错误",
                 task.id
             );
         }
@@ -2190,6 +2192,11 @@ async fn mark_completed_and_persist(
             t.total_size = final_total;
             t.downloaded_size = final_downloaded;
             t.progress = 100.0;
+            // 成功时必须清空上一次失败留下的 error：
+            // 2026-12-25 用户实测「图片已下载成功却仍提示 HTTP 403 Forbidden」——
+            // 首轮 403 失败落库后点重试成功，completed 行仍带着旧的 error，
+            // 前端 DownloadItem 对 completed + error 会以琥珀色展示，看起来像下载失败。
+            t.error = None;
             t.clone()
         })
     };
@@ -2316,6 +2323,15 @@ pub fn normalize_restored_status(task: &mut DownloadTask) -> bool {
     if matches!(task.status, DownloadStatus::Downloading | DownloadStatus::Pending) {
         task.status = DownloadStatus::Failed;
         task.error = Some("应用重启，下载已中断（不会自动续传，可手动点「重试」）".to_string());
+        true
+    } else if matches!(task.status, DownloadStatus::Completed)
+        && task.error.is_some()
+        && task.error.as_deref() != Some(SKIP_EXISTING_MESSAGE)
+    {
+        // 清理历史脏数据（2026-12-25）：旧版完成收尾不清 error，「失败→重试成功」的
+        // completed 行仍残留 `HTTP 403 Forbidden` 等旧错误，UI 会误以为下载失败。
+        // completed 状态唯一合法的 error 是「跳过已存在文件」的说明文案，其余一律清空。
+        task.error = None;
         true
     } else {
         false
@@ -3095,6 +3111,24 @@ mod tests {
             }
         }
 
+        #[test]
+        fn test_normalize_clears_stale_error_on_completed_but_keeps_skip_notice() {
+            // 2026-12-25 用户实测：图片下载成功却显示 HTTP 403 Forbidden（失败→重试成功的旧 error 残留）
+            let mut done = mk_task(DownloadStatus::Completed);
+            done.error = Some("HTTP 403 Forbidden".to_string());
+            assert!(normalize_restored_status(&mut done), "残留旧错误的 completed 行应被清理");
+            assert!(done.error.is_none());
+            assert_eq!(done.status, DownloadStatus::Completed, "清理 error 不得改状态");
+            // 幂等
+            assert!(!normalize_restored_status(&mut done));
+
+            // 「跳过已存在文件」的提示是 completed 唯一合法的 error，必须保留
+            let mut skipped = mk_task(DownloadStatus::Completed);
+            skipped.error = Some(SKIP_EXISTING_MESSAGE.to_string());
+            assert!(!normalize_restored_status(&mut skipped), "跳过说明不得被清掉");
+            assert_eq!(skipped.error.as_deref(), Some(SKIP_EXISTING_MESSAGE));
+        }
+
         #[tokio::test]
         async fn test_mark_completed_persists_to_db() {
             // 核心回归：完成收尾必须落库。修复前引擎只改内存 + emit 事件，
@@ -3121,6 +3155,30 @@ mod tests {
             assert_eq!(loaded[0].downloaded_size, 4096);
             assert_eq!(loaded[0].progress, 100.0);
             assert!(loaded[0].completed_at.is_some());
+        }
+
+        #[tokio::test]
+        async fn test_mark_completed_clears_stale_error() {
+            // 回归（2026-12-25 用户实测）：失败重试成功后 completed 行仍残留旧 error，
+            // UI 误显示“HTTP 403 Forbidden”。完成收尾必须清掉 error（内存 + DB 都要清）。
+            let db = Arc::new(TokioRwLock::new(Database::new_in_memory().unwrap()));
+            let mut task = mk_task(DownloadStatus::Failed);
+            task.id = "t-clear-stale-error".to_string();
+            task.error = Some("HTTP 403 Forbidden".to_string());
+            db.write().await.insert_task(&task).unwrap();
+            let tasks = Arc::new(TokioRwLock::new(HashMap::from([(
+                task.id.clone(),
+                task.clone(),
+            )])));
+
+            mark_completed_and_persist(&tasks, &Some(db.clone()), &task.id, 100, 100).await;
+
+            let mem = tasks.read().await;
+            assert!(mem.get(&task.id).unwrap().error.is_none(), "内存中的旧 error 必须清空");
+            drop(mem);
+            let loaded = db.read().await.load_tasks().unwrap();
+            assert_eq!(loaded[0].status, DownloadStatus::Completed);
+            assert!(loaded[0].error.is_none(), "DB 中的旧 error 必须清空（NULL）: {:?}", loaded[0].error);
         }
 
         #[tokio::test]
